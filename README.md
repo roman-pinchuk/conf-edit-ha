@@ -125,7 +125,6 @@ conf-edit-ha/
 │   └── styles.css      # VS Code-style CSS
 ├── static/             # Built frontend (generated)
 ├── config.yaml         # Add-on configuration
-├── build.yaml          # Multi-arch build config
 └── Dockerfile          # Container definition
 ```
 

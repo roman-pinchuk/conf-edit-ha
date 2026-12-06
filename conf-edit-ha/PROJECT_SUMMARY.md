@@ -65,7 +65,6 @@ A **lightweight** Home Assistant add-on that provides a web-based text editor fo
 ```
 conf-edit-ha/
 ├── config.yaml                    # HA add-on configuration
-├── build.yaml                     # Multi-arch build config
 ├── Dockerfile                     # Container definition
 ├── app.py                         # Flask backend (main server)
 ├── requirements.txt               # Python dependencies
