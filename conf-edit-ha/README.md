@@ -28,6 +28,10 @@ A lightweight Home Assistant add-on that provides a simple text editor for confi
 5. Start the add-on
 6. Access via the sidebar panel "Config Editor"
 
+The Home Assistant add-on is accessed through Ingress; it does not publish a
+host port. Open it from the Home Assistant sidebar rather than connecting
+directly to port 8099.
+
 ## Configuration
 
 Visual settings are available immediately from the gear button in the editor. Use it to change the theme, indentation guides, guide opacity, font size, line wrapping, and rainbow brackets.
@@ -53,6 +57,7 @@ Enable **Format YAML and JSON on save** in the appearance settings to apply Pret
 ## Security
 
 - All file operations are restricted to `/config` directory
+- The add-on accepts web requests only from the Home Assistant Ingress proxy
 - Automatic backups created before each save
 - No external dependencies or internet access required
 

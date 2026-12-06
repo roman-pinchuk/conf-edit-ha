@@ -8,6 +8,7 @@ from flask import Flask, jsonify, request, send_from_directory, send_file
 import requests
 import os
 import shutil
+import tempfile
 import logging
 import json
 from pathlib import Path
@@ -42,10 +43,20 @@ DEFAULT_SETTINGS = {
     'indent_opacity': 100,
 }
 SUPPORTED_FILE_EXTENSIONS = {'.yaml', '.yml', '.json', '.py', '.sh'}
+INGRESS_ONLY = os.getenv('INGRESS_ONLY', '').lower() == 'true'
+INGRESS_PROXY_IP = '172.30.32.2'
 
 # Ensure we have the token
 if not TOKEN:
     logger.warning("SUPERVISOR_TOKEN not found in environment")
+
+
+@app.before_request
+def restrict_to_ingress():
+    """Only allow the Supervisor proxy to reach the add-on web interface."""
+    if (INGRESS_ONLY and request.path != '/health'
+            and request.remote_addr != INGRESS_PROXY_IP):
+        return jsonify({'error': 'Access denied'}), 403
 
 
 @app.route('/')
@@ -305,13 +316,24 @@ def write_file(filename):
 
         # Create backup if file exists
         if resolved.exists():
+            backup_path = Path(f'{resolved}.backup')
+            temporary_backup = None
             try:
-                backup_path = Path(f'{resolved}.backup')
-                shutil.copy2(resolved, backup_path)
+                with tempfile.NamedTemporaryFile(
+                        dir=backup_path.parent,
+                        prefix=f'.{backup_path.name}.',
+                        delete=False) as temporary_file:
+                    temporary_backup = Path(temporary_file.name)
+                shutil.copy2(resolved, temporary_backup)
+                os.replace(temporary_backup, backup_path)
+                temporary_backup = None
                 logger.info("Created backup: %s", backup_path)
             except (OSError, IOError) as e:
                 logger.warning("Failed to create backup for %s: %s", filename, e)
                 # Continue without backup
+            finally:
+                if temporary_backup is not None:
+                    temporary_backup.unlink(missing_ok=True)
 
         # Write new content
         with resolved.open('w', encoding='utf-8') as f:

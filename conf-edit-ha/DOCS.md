@@ -48,6 +48,8 @@ Prettier formatting is disabled by default. Enable **Format YAML and JSON on sav
 
 All file operations are restricted to the `/config` directory for security. The add-on cannot access files outside this directory.
 
+The add-on web interface is available through Home Assistant Ingress only; it does not publish port 8099 on the host. Open the editor from the Home Assistant sidebar.
+
 ## Troubleshooting
 
 **Autocomplete not working?**
