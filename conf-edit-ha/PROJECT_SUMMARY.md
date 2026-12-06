@@ -10,7 +10,7 @@ A **lightweight** Home Assistant add-on that provides a web-based text editor fo
 - **Container Size:** ~50MB
 - **Total Lines of Code:** ~1,000
 - **Dependencies:** Minimal (Flask, CodeMirror 6, Vite)
-- **Platforms:** amd64, armv7, armhf, aarch64, i386
+- **Platforms:** amd64, aarch64
 
 ## Architecture
 

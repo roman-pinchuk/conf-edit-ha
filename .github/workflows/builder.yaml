@@ -47,3 +47,79 @@ jobs:
             echo "Error: static directory not found after build"
             exit 1
           fi
+
+  backend-tests:
+    name: Backend Tests (${{ matrix.arch }})
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Build Frontend
+        working-directory: ./conf-edit-ha/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build add-on image
+        run: |
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --load \
+            --tag "conf-edit-ha:${{ matrix.arch }}" \
+            ./conf-edit-ha
+
+      - name: Run backend tests in add-on image
+        run: |
+          docker run --rm \
+            --platform "${{ matrix.platform }}" \
+            --volume "$PWD/conf-edit-ha/tests:/tests:ro" \
+            --entrypoint python3 \
+            "conf-edit-ha:${{ matrix.arch }}" \
+            -m unittest discover -s /tests -v
+
+      - name: Smoke-test add-on container health
+        run: |
+          container="conf-edit-ha-${{ matrix.arch }}"
+          docker run --detach \
+            --platform "${{ matrix.platform }}" \
+            --name "$container" \
+            --env INGRESS_ONLY=true \
+            "conf-edit-ha:${{ matrix.arch }}"
+          trap 'docker rm --force "$container" >/dev/null 2>&1 || true' EXIT
+
+          for attempt in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$container")" = "healthy" ]; then
+              docker exec "$container" wget -qO- http://127.0.0.1:8099/health
+              exit 0
+            fi
+            if [ "$(docker inspect --format '{{.State.Status}}' "$container")" != "running" ]; then
+              docker logs "$container"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker logs "$container"
+          echo "Container did not become healthy"
+          exit 1

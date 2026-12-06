@@ -149,14 +149,6 @@ jobs:
           name: frontend-build
           path: conf-edit-ha/static/
 
-      - name: Set build args per architecture
-        run: |
-          case "${{ matrix.arch }}" in
-            amd64)   BF="ghcr.io/home-assistant/amd64-base-python:3.11-alpine3.18" ;;
-            aarch64) BF="ghcr.io/home-assistant/aarch64-base-python:3.11-alpine3.18" ;;
-          esac
-          echo "BUILD_FROM=$BF" >> $GITHUB_ENV
-
       - name: Patch config.yaml with release version
         run: |
           sed -i "s/^version:.*/version: \"${GITHUB_REF_NAME#v}\"/" conf-edit-ha/config.yaml
@@ -166,8 +158,6 @@ jobs:
         uses: home-assistant/builder/actions/build-image@2026.03.2
         with:
           arch: ${{ matrix.arch }}
-          build-args: |
-            BUILD_FROM=${{ env.BUILD_FROM }}
           context: ./conf-edit-ha
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image: ${{ matrix.image }}

@@ -16,7 +16,7 @@ A lightweight Home Assistant add-on that provides a simple text editor for confi
 - **State persistence** - remembers last opened file
 - **Tree browser** with folder navigation
 - **Auto-backup** on every save (creates `.backup` files)
-- **Multi-architecture support** (amd64, aarch64, armv7, armhf, i386)
+- **Multi-architecture support** (amd64, aarch64)
 - **Ingress support** - runs securely within Home Assistant
 
 ## Installation

@@ -6,7 +6,7 @@
 [![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=Dependabot&style=flat-square)](https://github.com/roman-pinchuk/conf-edit-ha/security/dependabot)
 [![Last commit](https://img.shields.io/github/last-commit/roman-pinchuk/conf-edit-ha?style=flat-square)](https://github.com/roman-pinchuk/conf-edit-ha/commits/main)
 [![License](https://img.shields.io/github/license/roman-pinchuk/conf-edit-ha?style=flat-square)](LICENSE.md)
-[![Python](https://img.shields.io/badge/python-3.11-blue?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.14-blue?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Home Assistant Ingress](https://img.shields.io/badge/Home%20Assistant-Ingress-blue?style=flat-square)](https://developers.home-assistant.io/docs/apps/presentation/#ingress)
 ![Supports amd64](https://img.shields.io/badge/amd64-yes-green?style=flat-square)
 ![Supports aarch64](https://img.shields.io/badge/aarch64-yes-green?style=flat-square)
@@ -30,7 +30,7 @@ A lightweight Home Assistant add-on that provides a simple text editor for confi
 - **State persistence** - remembers last opened file
 - **Tree browser** with folder navigation
 - **Auto-backup** on every save (creates `.backup` files)
-- **Multi-architecture support** (amd64, aarch64, armv7, armhf, i386)
+- **Multi-architecture support** (amd64, aarch64)
 - **Ingress support** - runs securely within Home Assistant
 
 ## Installation

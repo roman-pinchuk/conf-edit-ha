@@ -16,7 +16,7 @@ A lightweight Home Assistant add-on that provides a web-based text editor for co
 
 ## Tech Stack
 
-*   **Backend:** Python 3.11 + Flask + Gunicorn (Production WSGI)
+*   **Backend:** Python 3.14 + Flask + Gunicorn (Production WSGI)
 *   **Frontend:** TypeScript + Vite + CodeMirror 6 (Vanilla TS)
 *   **Container:** Alpine Linux based (via Home Assistant base images)
 *   **Styling:** CSS Variables (VS Code-like dark/light themes)

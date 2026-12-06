@@ -2,16 +2,13 @@
 
 ## Multi-Architecture Support
 
-This add-on supports multiple architectures:
+This add-on supports these architectures:
 - `amd64` - Intel/AMD 64-bit (most PCs and servers)
 - `aarch64` - ARM 64-bit (Raspberry Pi 4, newer ARM devices)
-- `armv7` - ARM 32-bit (Raspberry Pi 3, older ARM devices)
-- `armhf` - ARM hard-float (older ARM devices)
-- `i386` - Intel 32-bit (legacy x86 systems)
 
 ## Building for Home Assistant
 
-When published to the Home Assistant add-on repository, the build system will automatically build for all architectures using the `build.yaml` configuration.
+When published to the Home Assistant add-on repository, the Home Assistant builder builds the architectures listed in `config.yaml`. The Dockerfile selects the pinned, multi-architecture Home Assistant base image directly.
 
 ## Local Development Build
 
@@ -40,26 +37,25 @@ docker buildx create --name ha-builder --use
 
 # Build for multiple platforms
 docker buildx build \
-  --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  --build-arg BUILD_FROM=ghcr.io/home-assistant/amd64-base-python:3.11-alpine3.18 \
+  --platform linux/amd64,linux/arm64 \
   -t conf-edit-ha:latest \
   .
 ```
 
 ## Home Assistant Builder Integration
 
-The `build.yaml` file configures the official Home Assistant builder:
+The Dockerfile declares the base image and image labels:
 
-```yaml
-build_from:
-  aarch64: "ghcr.io/home-assistant/aarch64-base-python:3.11-alpine3.18"
-  amd64: "ghcr.io/home-assistant/amd64-base-python:3.11-alpine3.18"
-  armhf: "ghcr.io/home-assistant/armhf-base-python:3.11-alpine3.18"
-  armv7: "ghcr.io/home-assistant/armv7-base-python:3.11-alpine3.18"
-  i386: "ghcr.io/home-assistant/i386-base-python:3.11-alpine3.18"
+```dockerfile
+FROM ghcr.io/home-assistant/base-python:3.14-alpine3.24
+
+LABEL \
+  org.opencontainers.image.title="Configuration Editor" \
+  org.opencontainers.image.description="Lightweight YAML and JSON editor for Home Assistant" \
+  org.opencontainers.image.source="https://github.com/roman-pinchuk/conf-edit-ha"
 ```
 
-The builder automatically injects the correct base image via the `BUILD_FROM` argument during builds.
+This multi-architecture image includes Python 3.14 and pip for `amd64` and `aarch64`.
 
 ## Frontend Build
 
