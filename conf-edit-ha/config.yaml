@@ -9,11 +9,9 @@ arch:
   - amd64
 init: false
 startup: services
-ports:
-  8099/tcp: 8099
-ports_description:
-  8099/tcp: "Web interface"
 ingress: true
+environment:
+  INGRESS_ONLY: "true"
 panel_icon: mdi:file-document-edit
 panel_title: "Config Editor"
 hassio_api: true

@@ -8,6 +8,9 @@ from flask import Flask, jsonify, request, send_from_directory, send_file
 import requests
 import os
 import shutil
+import secrets
+import stat
+import ipaddress
 import logging
 import json
 from pathlib import Path
@@ -42,10 +45,90 @@ DEFAULT_SETTINGS = {
     'indent_opacity': 100,
 }
 SUPPORTED_FILE_EXTENSIONS = {'.yaml', '.yml', '.json', '.py', '.sh'}
+INGRESS_ONLY = os.getenv('INGRESS_ONLY', '').lower() == 'true'
+INGRESS_PROXY_IP = '172.30.32.2'
 
 # Ensure we have the token
 if not TOKEN:
     logger.warning("SUPERVISOR_TOKEN not found in environment")
+
+
+@app.before_request
+def restrict_to_ingress():
+    """Only allow the Supervisor proxy to reach the add-on web interface."""
+    if not INGRESS_ONLY or request.remote_addr == INGRESS_PROXY_IP:
+        return None
+
+    if request.path == '/health':
+        try:
+            if ipaddress.ip_address(request.remote_addr).is_loopback:
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    return jsonify({'error': 'Access denied'}), 403
+
+
+def create_backup(config_root, resolved):
+    """Atomically back up a file using paths anchored to an open config directory."""
+    relative_path = resolved.relative_to(config_root)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open(config_root, directory_flags)
+    temporary_name = None
+
+    try:
+        for directory in relative_path.parts[:-1]:
+            next_fd = os.open(directory, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+
+        source_name = relative_path.parts[-1]
+        source_fd = os.open(
+            source_name,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=directory_fd)
+        with os.fdopen(source_fd, 'rb') as source_file:
+            source_stat = os.fstat(source_file.fileno())
+            if not stat.S_ISREG(source_stat.st_mode):
+                raise OSError('Backup source is not a regular file')
+
+            for _ in range(10):
+                candidate = f'.{source_name}.backup-{secrets.token_hex(8)}'
+                try:
+                    temporary_fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=directory_fd)
+                    temporary_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError('Could not allocate a temporary backup file')
+
+            with os.fdopen(temporary_fd, 'wb') as backup_file:
+                shutil.copyfileobj(source_file, backup_file)
+                os.fchmod(backup_file.fileno(), stat.S_IMODE(source_stat.st_mode))
+                os.utime(
+                    backup_file.fileno(),
+                    ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+
+        backup_name = f'{source_name}.backup'
+        os.replace(
+            temporary_name,
+            backup_name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd)
+        temporary_name = None
+        logger.info("Created backup: %s", resolved.with_name(backup_name))
+    finally:
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_fd)
+            except OSError as e:
+                logger.warning("Failed to remove temporary backup: %s", e)
+        os.close(directory_fd)
 
 
 @app.route('/')
@@ -306,10 +389,8 @@ def write_file(filename):
         # Create backup if file exists
         if resolved.exists():
             try:
-                backup_path = Path(f'{resolved}.backup')
-                shutil.copy2(resolved, backup_path)
-                logger.info("Created backup: %s", backup_path)
-            except (OSError, IOError) as e:
+                create_backup(config_root, resolved)
+            except (OSError, IOError, ValueError) as e:
                 logger.warning("Failed to create backup for %s: %s", filename, e)
                 # Continue without backup
 
