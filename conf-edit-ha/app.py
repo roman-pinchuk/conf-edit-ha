@@ -69,23 +69,54 @@ def restrict_to_ingress():
     return jsonify({'error': 'Access denied'}), 403
 
 
-def create_backup(config_root, resolved):
-    """Atomically back up a file using paths anchored to an open config directory."""
-    relative_path = resolved.relative_to(config_root)
+def resolve_config_file(filename):
+    """Resolve a requested file and ensure it is within the config directory."""
+    if '\x00' in filename:
+        raise PermissionError('Invalid file path')
+
+    config_root = Path(CONFIG_DIR).resolve()
+    resolved = (config_root / filename).resolve()
+    try:
+        relative_path = resolved.relative_to(config_root)
+    except ValueError as e:
+        raise PermissionError('File path is outside the config directory') from e
+
+    if not relative_path.parts:
+        raise PermissionError('A file path is required')
+
+    if resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
+        raise PermissionError('Unsupported file type')
+
+    return config_root, resolved, relative_path
+
+
+def open_config_parent(config_root, relative_path):
+    """Open the parent directory beneath config_root without following symlinks."""
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory_fd = os.open(config_root, directory_flags)
-    temporary_name = None
+    directory_fd = os.open('/', directory_flags)
 
     try:
-        for directory in relative_path.parts[:-1]:
+        for directory in (*Path(config_root).parts[1:], *relative_path.parts[:-1]):
             next_fd = os.open(directory, directory_flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = next_fd
+        return directory_fd
+    except Exception:
+        os.close(directory_fd)
+        raise
 
+
+def create_backup(config_root, resolved):
+    """Atomically back up a file using paths anchored to an open config directory."""
+    relative_path = resolved.relative_to(config_root)
+    directory_fd = open_config_parent(config_root, relative_path)
+    temporary_name = None
+
+    try:
         source_name = relative_path.parts[-1]
         source_fd = os.open(
             source_name,
-            os.O_RDONLY | os.O_NOFOLLOW,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=directory_fd)
         with os.fdopen(source_fd, 'rb') as source_file:
             source_stat = os.fstat(source_file.fileno())
@@ -342,27 +373,33 @@ def list_files():
 def read_file(filename):
     """Read the content of a specific file"""
     try:
-        resolved = Path(CONFIG_DIR, filename).resolve()
-        config_root = Path(CONFIG_DIR).resolve()
-        if config_root not in resolved.parents or resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
-            logger.warning("Path validation failed for: %s", filename)
-            return jsonify({'error': 'Access denied'}), 403
-
-        with resolved.open('r', encoding='utf-8') as f:
-            content = f.read()
+        config_root, _, relative_path = resolve_config_file(filename)
+        directory_fd = open_config_parent(config_root, relative_path)
+        try:
+            file_fd = os.open(
+                relative_path.parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd)
+            with os.fdopen(file_fd, 'r', encoding='utf-8') as file_handle:
+                file_stat = os.fstat(file_handle.fileno())
+                if not stat.S_ISREG(file_stat.st_mode):
+                    return jsonify({'error': 'File is not a regular file'}), 400
+                content = file_handle.read()
+        finally:
+            os.close(directory_fd)
 
         return jsonify({
             'filename': filename,
             'content': content,
-            'size': resolved.stat().st_size,
-            'modified': datetime.fromtimestamp(resolved.stat().st_mtime).isoformat()
+            'size': file_stat.st_size,
+            'modified': datetime.fromtimestamp(file_stat.st_mtime).isoformat()
         }), 200
 
+    except PermissionError:
+        logger.warning("Path validation failed or access denied for: %s", filename)
+        return jsonify({'error': 'Access denied'}), 403
     except FileNotFoundError:
         return jsonify({'error': 'File not found'}), 404
-    except PermissionError:
-        logger.error("Permission denied reading file %s", filename)
-        return jsonify({'error': 'Permission denied'}), 403
     except UnicodeDecodeError:
         return jsonify({'error': 'File is not a text file'}), 400
     except OSError as e:
@@ -374,10 +411,7 @@ def read_file(filename):
 def write_file(filename):
     """Write content to a specific file (creates backup first)"""
     try:
-        resolved = Path(CONFIG_DIR, filename).resolve()
-        config_root = Path(CONFIG_DIR).resolve()
-        if config_root not in resolved.parents or resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
-            return jsonify({'error': 'Access denied'}), 403
+        config_root, resolved, relative_path = resolve_config_file(filename)
 
         # Get content from request
         data = request.get_json()
@@ -385,25 +419,52 @@ def write_file(filename):
             return jsonify({'error': 'No content provided'}), 400
 
         content = data['content']
+        if not isinstance(content, str):
+            return jsonify({'error': 'Content must be text'}), 400
 
-        # Create backup if file exists
-        if resolved.exists():
+        directory_fd = open_config_parent(config_root, relative_path)
+        try:
+            target_name = relative_path.parts[-1]
             try:
-                create_backup(config_root, resolved)
-            except (OSError, IOError, ValueError) as e:
-                logger.warning("Failed to create backup for %s: %s", filename, e)
-                # Continue without backup
+                target_stat = os.stat(
+                    target_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False)
+            except FileNotFoundError:
+                target_exists = False
+            else:
+                target_exists = stat.S_ISREG(target_stat.st_mode)
+                if not target_exists:
+                    return jsonify({'error': 'Not a regular file'}), 400
 
-        # Write new content
-        with resolved.open('w', encoding='utf-8') as f:
-            f.write(content)
+            if target_exists:
+                try:
+                    create_backup(config_root, resolved)
+                except (OSError, IOError, ValueError) as e:
+                    logger.warning("Failed to create backup for %s: %s", filename, e)
+                    # Continue without backup
+
+            file_fd = os.open(
+                target_name,
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o666,
+                dir_fd=directory_fd)
+            with os.fdopen(file_fd, 'w', encoding='utf-8') as file_handle:
+                if not stat.S_ISREG(os.fstat(file_handle.fileno()).st_mode):
+                    return jsonify({'error': 'Not a regular file'}), 400
+                file_handle.truncate(0)
+                file_handle.write(content)
+                file_handle.flush()
+                file_stat = os.fstat(file_handle.fileno())
+        finally:
+            os.close(directory_fd)
 
         logger.info("Saved file: %s", resolved)
 
         return jsonify({
             'success': True,
             'filename': filename,
-            'size': resolved.stat().st_size
+            'size': file_stat.st_size
         }), 200
 
     except PermissionError:

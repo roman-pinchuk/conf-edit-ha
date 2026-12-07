@@ -64,6 +64,32 @@ class SecurityBehaviorTests(unittest.TestCase):
         self.assertEqual(external_health_response.status_code, 403)
         ingress_response.close()
 
+    def test_read_normalizes_line_endings_and_reports_disk_size(self):
+        with TemporaryDirectory() as temp_dir:
+            contents = b'first: true\r\nsecond: false\r\n'
+            (Path(temp_dir) / 'configuration.yaml').write_bytes(contents)
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                response = self.client.get('/api/files/configuration.yaml')
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json['content'], 'first: true\nsecond: false\n')
+            self.assertEqual(response.json['size'], len(contents))
+
+    def test_save_reports_flushed_byte_size_when_replacing_content(self):
+        with TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / 'configuration.yaml'
+            source.write_text('description: previous longer value\n', encoding='utf-8')
+            content = 'name: café\n'
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                response = self.client.put(
+                    '/api/files/configuration.yaml', json={'content': content})
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(source.read_bytes(), content.encode('utf-8'))
+            self.assertEqual(response.json['size'], source.stat().st_size)
+
     def test_save_replaces_backup_symlink_without_following_it(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -84,6 +110,105 @@ class SecurityBehaviorTests(unittest.TestCase):
             self.assertEqual(backup.read_text(encoding='utf-8'), 'before: true')
             self.assertEqual(outside_target.read_text(encoding='utf-8'), 'untouched: true')
             self.assertEqual(source.read_text(encoding='utf-8'), 'after: true')
+
+    def test_read_and_write_allow_symlinks_that_resolve_inside_config(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / 'configuration.yaml'
+            source.write_text('before: true', encoding='utf-8')
+            alias = root / 'alias.yaml'
+            alias.symlink_to(source)
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                read_response = self.client.get('/api/files/alias.yaml')
+                write_response = self.client.put(
+                    '/api/files/alias.yaml',
+                    json={'content': 'after: true'})
+
+            self.assertEqual(read_response.status_code, 200)
+            self.assertEqual(read_response.json['content'], 'before: true')
+            self.assertEqual(write_response.status_code, 200)
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(source.read_text(encoding='utf-8'), 'after: true')
+
+    def test_read_and_write_reject_symlinks_that_resolve_outside_config(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / 'config'
+            root.mkdir()
+            outside = Path(temp_dir) / 'outside.yaml'
+            outside.write_text('private: true', encoding='utf-8')
+            link = root / 'outside.yaml'
+            link.symlink_to(outside)
+
+            with patch.object(app, 'CONFIG_DIR', str(root)):
+                read_response = self.client.get('/api/files/outside.yaml')
+                write_response = self.client.put(
+                    '/api/files/outside.yaml',
+                    json={'content': 'overwritten: true'})
+
+            self.assertEqual(read_response.status_code, 403)
+            self.assertEqual(write_response.status_code, 403)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'private: true')
+
+    def test_resolve_config_file_rejects_parent_traversal(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / 'config'
+            root.mkdir()
+
+            with patch.object(app, 'CONFIG_DIR', str(root)):
+                with self.assertRaises(PermissionError):
+                    app.resolve_config_file('../outside.yaml')
+
+    def test_read_rejects_parent_directory_replaced_with_external_symlink(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / 'config'
+            root.mkdir()
+            nested = root / 'nested'
+            nested.mkdir()
+            (nested / 'configuration.yaml').write_text('inside: true', encoding='utf-8')
+            outside = Path(temp_dir) / 'outside'
+            outside.mkdir()
+            (outside / 'configuration.yaml').write_text('private: true', encoding='utf-8')
+
+            open_config_parent = app.open_config_parent
+
+            def replace_directory_then_open(config_root, relative_path):
+                nested.rename(root / 'moved')
+                nested.symlink_to(outside, target_is_directory=True)
+                return open_config_parent(config_root, relative_path)
+
+            with patch.object(app, 'CONFIG_DIR', str(root)), \
+                    patch.object(
+                        app, 'open_config_parent',
+                        side_effect=replace_directory_then_open):
+                response = self.client.get('/api/files/nested/configuration.yaml')
+
+            self.assertNotEqual(response.status_code, 200)
+            self.assertNotIn('private: true', response.get_data(as_text=True))
+
+    def test_write_rejects_target_replaced_with_external_symlink(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / 'config'
+            root.mkdir()
+            target = root / 'configuration.yaml'
+            target.write_text('inside: true', encoding='utf-8')
+            outside = Path(temp_dir) / 'outside.yaml'
+            outside.write_text('private: true', encoding='utf-8')
+
+            def replace_target_after_backup_check(_config_root, _resolved):
+                target.unlink()
+                target.symlink_to(outside)
+
+            with patch.object(app, 'CONFIG_DIR', str(root)), \
+                    patch.object(
+                        app, 'create_backup',
+                        side_effect=replace_target_after_backup_check):
+                response = self.client.put(
+                    '/api/files/configuration.yaml',
+                    json={'content': 'overwritten: true'})
+
+            self.assertNotEqual(response.status_code, 200)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'private: true')
 
     def test_save_continues_when_backup_creation_fails(self):
         with TemporaryDirectory() as temp_dir:
