@@ -117,7 +117,7 @@ class SecurityBehaviorTests(unittest.TestCase):
             source = root / 'configuration.yaml'
             source.write_text('before: true', encoding='utf-8')
             alias = root / 'alias.yaml'
-            alias.symlink_to(source)
+            alias.symlink_to(source.name)
 
             with patch.object(app, 'CONFIG_DIR', temp_dir):
                 read_response = self.client.get('/api/files/alias.yaml')
@@ -131,6 +131,37 @@ class SecurityBehaviorTests(unittest.TestCase):
             self.assertTrue(alias.is_symlink())
             self.assertEqual(source.read_text(encoding='utf-8'), 'after: true')
 
+    def test_read_and_write_reject_absolute_symlinks_inside_config(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / 'configuration.yaml'
+            source.write_text('before: true', encoding='utf-8')
+            (root / 'alias.yaml').symlink_to(source)
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                read_response = self.client.get('/api/files/alias.yaml')
+                write_response = self.client.put(
+                    '/api/files/alias.yaml', json={'content': 'after: true'})
+
+            self.assertEqual(read_response.status_code, 403)
+            self.assertEqual(write_response.status_code, 403)
+            self.assertEqual(source.read_text(encoding='utf-8'), 'before: true')
+
+    def test_save_creates_file_through_relative_directory_symlink(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / 'nested').mkdir()
+            (root / 'alias').symlink_to('nested', target_is_directory=True)
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                response = self.client.put(
+                    '/api/files/alias/new.yaml', json={'content': 'new: true'})
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                (root / 'nested' / 'new.yaml').read_text(encoding='utf-8'),
+                'new: true')
+
     def test_read_and_write_reject_symlinks_that_resolve_outside_config(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir) / 'config'
@@ -138,7 +169,7 @@ class SecurityBehaviorTests(unittest.TestCase):
             outside = Path(temp_dir) / 'outside.yaml'
             outside.write_text('private: true', encoding='utf-8')
             link = root / 'outside.yaml'
-            link.symlink_to(outside)
+            link.symlink_to('../outside.yaml')
 
             with patch.object(app, 'CONFIG_DIR', str(root)):
                 read_response = self.client.get('/api/files/outside.yaml')
@@ -149,6 +180,18 @@ class SecurityBehaviorTests(unittest.TestCase):
             self.assertEqual(read_response.status_code, 403)
             self.assertEqual(write_response.status_code, 403)
             self.assertEqual(outside.read_text(encoding='utf-8'), 'private: true')
+
+    def test_read_and_write_reject_symlink_loops(self):
+        with TemporaryDirectory() as temp_dir:
+            (Path(temp_dir) / 'loop.yaml').symlink_to('loop.yaml')
+
+            with patch.object(app, 'CONFIG_DIR', temp_dir):
+                read_response = self.client.get('/api/files/loop.yaml')
+                write_response = self.client.put(
+                    '/api/files/loop.yaml', json={'content': 'new: true'})
+
+            self.assertEqual(read_response.status_code, 403)
+            self.assertEqual(write_response.status_code, 403)
 
     def test_resolve_config_file_rejects_parent_traversal(self):
         with TemporaryDirectory() as temp_dir:

@@ -6,7 +6,10 @@ Flask backend with API endpoints for file operations and HA entity discovery
 
 from flask import Flask, jsonify, request, send_from_directory, send_file
 import requests
+import ctypes
+import errno
 import os
+import platform
 import shutil
 import secrets
 import stat
@@ -47,6 +50,9 @@ DEFAULT_SETTINGS = {
 SUPPORTED_FILE_EXTENSIONS = {'.yaml', '.yml', '.json', '.py', '.sh'}
 INGRESS_ONLY = os.getenv('INGRESS_ONLY', '').lower() == 'true'
 INGRESS_PROXY_IP = '172.30.32.2'
+OPENAT2_SYSCALL = {'x86_64': 437, 'aarch64': 437}
+RESOLVE_NO_MAGICLINKS = 0x02
+RESOLVE_BENEATH = 0x08
 
 # Ensure we have the token
 if not TOKEN:
@@ -69,13 +75,59 @@ def restrict_to_ingress():
     return jsonify({'error': 'Access denied'}), 403
 
 
-def resolve_config_file(filename):
+class OpenHow(ctypes.Structure):
+    """Linux openat2 argument layout."""
+    _fields_ = [
+        ('flags', ctypes.c_uint64),
+        ('mode', ctypes.c_uint64),
+        ('resolve', ctypes.c_uint64),
+    ]
+
+
+def resolve_beneath(root_fd, filename):
+    """Get the canonical path from a kernel-confined lookup."""
+    syscall_number = OPENAT2_SYSCALL.get(platform.machine())
+    if platform.system() != 'Linux' or syscall_number is None:
+        raise OSError(errno.ENOSYS, 'Confined file lookup is unavailable')
+
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+    how = OpenHow(
+        os.O_PATH | os.O_CLOEXEC, 0, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)
+    fd = syscall(
+        syscall_number, root_fd, os.fsencode(filename),
+        ctypes.byref(how), ctypes.sizeof(how))
+    if fd < 0:
+        error = ctypes.get_errno()
+        if error in (errno.EXDEV, errno.ELOOP):
+            raise PermissionError('Path escapes the config directory or uses an unsupported symlink')
+        raise OSError(error, os.strerror(error))
+
+    try:
+        return Path(os.readlink(f'/proc/self/fd/{fd}'))
+    finally:
+        os.close(fd)
+
+
+def resolve_config_file(filename, allow_create=False):
     """Resolve a requested file and ensure it is within the config directory."""
-    if '\x00' in filename:
+    requested_path = Path(filename)
+    if '\x00' in filename or requested_path.is_absolute():
         raise PermissionError('Invalid file path')
 
     config_root = Path(CONFIG_DIR).resolve()
-    resolved = (config_root / filename).resolve()
+    root_fd = os.open(config_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            resolved = resolve_beneath(root_fd, filename)
+        except FileNotFoundError:
+            if not allow_create or not requested_path.name:
+                raise
+            parent = resolve_beneath(root_fd, str(requested_path.parent))
+            resolved = parent / requested_path.name
+    finally:
+        os.close(root_fd)
+
     try:
         relative_path = resolved.relative_to(config_root)
     except ValueError as e:
@@ -397,7 +449,9 @@ def read_file(filename):
 
     except PermissionError:
         logger.warning("Path validation failed or access denied for: %s", filename)
-        return jsonify({'error': 'Access denied'}), 403
+        return jsonify({
+            'error': 'Access denied; symlinks must be relative and stay inside the config directory'
+        }), 403
     except FileNotFoundError:
         return jsonify({'error': 'File not found'}), 404
     except UnicodeDecodeError:
@@ -411,7 +465,8 @@ def read_file(filename):
 def write_file(filename):
     """Write content to a specific file (creates backup first)"""
     try:
-        config_root, resolved, relative_path = resolve_config_file(filename)
+        config_root, resolved, relative_path = resolve_config_file(
+            filename, allow_create=True)
 
         # Get content from request
         data = request.get_json()
@@ -469,7 +524,9 @@ def write_file(filename):
 
     except PermissionError:
         logger.error("Permission denied writing to file %s", filename)
-        return jsonify({'error': 'Permission denied'}), 403
+        return jsonify({
+            'error': 'Access denied; symlinks must be relative and stay inside the config directory'
+        }), 403
     except (OSError, IOError) as e:
         logger.error("Error writing file %s: %s", filename, e)
         return jsonify({'error': 'Failed to write file'}), 500
