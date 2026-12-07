@@ -81,7 +81,7 @@ docker stop conf-edit-test     # Stop container
 
 ### Multi-Arch Builds
 ```bash
-make build-multiarch   # Build for linux/amd64, linux/arm64, linux/arm/v7
+make build-multiarch   # Build for linux/amd64, linux/arm64
 ```
 
 ## Code Style Guidelines
@@ -196,7 +196,7 @@ def build_file_tree(root_path, current_path=None):
 - `CONFIG_DIR`: Directory for YAML files (fallback: `/config` → `/homeassistant`)
 
 ### Docker
-- Base image: Home Assistant Alpine Python 3.11
+- Base image: Home Assistant `base-python:3.14-alpine3.24`
 - Mount point: `/config` → test config directory
 - Port: 8099
 - Frontend built to `static/` before Docker build

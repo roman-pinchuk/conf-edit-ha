@@ -58,7 +58,7 @@ build-multiarch: build-frontend ## Build for multiple architectures
 	@echo "$(GREEN)Building multi-arch image...$(NC)"
 	docker buildx create --name ha-builder --use || true
 	docker buildx build \
-		--platform linux/amd64,linux/arm64,linux/arm/v7 \
+		--platform linux/amd64,linux/arm64 \
 		-t conf-edit-ha:multiarch \
 		.
 

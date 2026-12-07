@@ -16,7 +16,7 @@ A lightweight Home Assistant add-on that provides a web-based text editor for co
 
 ## Tech Stack
 
-*   **Backend:** Python 3.11 + Flask + Gunicorn (Production WSGI)
+*   **Backend:** Python 3.14 + Flask + Gunicorn (Production WSGI)
 *   **Frontend:** TypeScript + Vite + CodeMirror 6 (Vanilla TS)
 *   **Container:** Alpine Linux based (via Home Assistant base images)
 *   **Styling:** CSS Variables (VS Code-like dark/light themes)
@@ -33,7 +33,6 @@ A lightweight Home Assistant add-on that provides a web-based text editor for co
 └── conf-edit-ha/          # Add-on source directory
     ├── app.py             # Main Flask application
     ├── config.yaml        # Add-on configuration (metadata, options)
-    ├── build.yaml         # Multi-arch build configuration (base images, labels)
     ├── Dockerfile         # Docker container definition
     ├── requirements.txt   # Python backend dependencies (includes gunicorn)
     ├── run.sh             # Entrypoint script (starts Gunicorn)

@@ -1,5 +1,9 @@
-ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-python:3.11-alpine3.18
-FROM $BUILD_FROM
+FROM ghcr.io/home-assistant/base-python:3.14-alpine3.24
+
+LABEL \
+  org.opencontainers.image.title="Configuration Editor" \
+  org.opencontainers.image.description="Lightweight YAML and JSON editor for Home Assistant" \
+  org.opencontainers.image.source="https://github.com/roman-pinchuk/conf-edit-ha"
 
 # Set working directory
 WORKDIR /app
