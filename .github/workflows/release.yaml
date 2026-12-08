@@ -261,6 +261,9 @@ jobs:
     name: Publish multi-arch manifest
     needs: [init, build]
     runs-on: ubuntu-latest
+    outputs:
+      amd64_digest: ${{ steps.verify.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.verify.outputs.arm64_digest }}
     permissions:
       contents: read
       id-token: write
@@ -297,6 +300,7 @@ jobs:
           image-tags: ${{ needs.init.outputs.version }}
 
       - name: Verify versioned manifest and image revisions
+        id: verify
         env:
           VERSION: ${{ needs.init.outputs.version }}
         run: |
@@ -441,7 +445,9 @@ jobs:
 
       - name: Promote verified versioned images to latest
         env:
-          VERSION: ${{ needs.init.outputs.version }}
+          AMD64_DIGEST: ${{ needs.manifest.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.manifest.outputs.arm64_digest }}
         run: |
           bash .github/scripts/release-images.sh promote-latest \
-            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$VERSION" "$GITHUB_SHA"
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$GITHUB_SHA" \
+            "$AMD64_DIGEST" "$ARM64_DIGEST"

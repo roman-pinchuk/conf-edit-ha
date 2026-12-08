@@ -3,6 +3,18 @@
 set -euo pipefail
 
 readonly REVISION_LABEL="org.opencontainers.image.revision"
+TEMP_FILES=()
+
+new_temp_file() {
+  TEMP_FILE=$(mktemp)
+  TEMP_FILES+=("$TEMP_FILE")
+}
+
+cleanup_temp_files() {
+  if ((${#TEMP_FILES[@]})); then
+    rm -f -- "${TEMP_FILES[@]}"
+  fi
+}
 
 usage() {
   echo "Usage: $0 {check-architecture|check-manifest|verify-manifest|promote-latest} ..." >&2
@@ -65,21 +77,37 @@ manifest_for() {
   docker buildx imagetools inspect --raw "${image}:${version}" > "$output_file"
 }
 
-verify_architecture_revision() {
-  local image="$1"
-  local version="$2"
-  local docker_arch="$3"
-  local expected_revision="$4"
+verify_image_revision() {
+  local image_ref="$1"
+  local docker_arch="$2"
+  local expected_revision="$3"
   local actual_revision
 
-  docker pull --platform "linux/${docker_arch}" "${image}:${version}"
+  docker pull --platform "linux/${docker_arch}" "$image_ref"
   actual_revision=$(docker image inspect \
     --format "{{ index .Config.Labels \"${REVISION_LABEL}\" }}" \
-    "${image}:${version}")
+    "$image_ref")
   if [[ "$actual_revision" != "$expected_revision" ]]; then
-    echo "Image ${image}:${version} has unexpected source revision '${actual_revision}'" >&2
+    echo "Image ${image_ref} has unexpected source revision '${actual_revision}'" >&2
     return 1
   fi
+}
+
+compare_manifest_architecture() {
+  local generic_manifest="$1"
+  local source_manifest="$2"
+  local architecture="$3"
+  local context="$4"
+  local expected_digest
+  local actual_digest
+
+  expected_digest=$(platform_digest "$source_manifest" "$architecture")
+  actual_digest=$(platform_digest "$generic_manifest" "$architecture")
+  if [[ "$actual_digest" != "$expected_digest" ]]; then
+    echo "$context does not match the verified linux/${architecture} image" >&2
+    return 1
+  fi
+  printf '%s\n' "$expected_digest"
 }
 
 check_architecture_image() {
@@ -91,9 +119,10 @@ check_architecture_image() {
   local inspect_error
 
   docker_arch=$(platform_name "$architecture")
-  inspect_error=$(mktemp)
+  new_temp_file
+  inspect_error=$TEMP_FILE
   if docker buildx imagetools inspect "${image}:${version}" >/dev/null 2>"$inspect_error"; then
-    verify_architecture_revision "$image" "$version" "$docker_arch" "$expected_revision"
+    verify_image_revision "${image}:${version}" "$docker_arch" "$expected_revision"
     write_output build false
   elif missing_registry_tag "$inspect_error"; then
     write_output build true
@@ -114,14 +143,13 @@ check_versioned_manifest() {
   local inspect_error
   local generic_manifest
   local arch_manifest
-  local expected_digest
-  local actual_digest
   local architecture
-  local docker_arch
 
   generic_image=$(generic_image_name "$owner" "$image_name")
-  inspect_error=$(mktemp)
-  generic_manifest=$(mktemp)
+  new_temp_file
+  inspect_error=$TEMP_FILE
+  new_temp_file
+  generic_manifest=$TEMP_FILE
   if ! docker buildx imagetools inspect --raw "${generic_image}:${version}" \
     >"$generic_manifest" 2>"$inspect_error"; then
     if missing_registry_tag "$inspect_error"; then
@@ -136,18 +164,13 @@ check_versioned_manifest() {
   fi
 
   for architecture in amd64 arm64; do
-    docker_arch=$(platform_name "$architecture")
-    arch_manifest=$(mktemp)
+    new_temp_file
+    arch_manifest=$TEMP_FILE
     manifest_for "$(arch_image_name "$owner" "$image_name" "$architecture")" \
       "$version" "$arch_manifest"
-    expected_digest=$(platform_digest "$arch_manifest" "$architecture")
-    actual_digest=$(platform_digest "$generic_manifest" "$architecture")
+    compare_manifest_architecture "$generic_manifest" "$arch_manifest" \
+      "$architecture" "Existing ${generic_image}:${version}" >/dev/null
     rm -f "$arch_manifest"
-    if [[ "$actual_digest" != "$expected_digest" ]]; then
-      rm -f "$inspect_error" "$generic_manifest"
-      echo "Existing ${generic_image}:${version} does not match the verified linux/${architecture} image" >&2
-      return 1
-    fi
   done
 
   write_output publish false
@@ -163,29 +186,26 @@ verify_versioned_manifest() {
   local generic_manifest
   local arch_manifest
   local expected_digest
-  local actual_digest
   local architecture
   local docker_arch
   local source_image
 
   generic_image=$(generic_image_name "$owner" "$image_name")
-  generic_manifest=$(mktemp)
+  new_temp_file
+  generic_manifest=$TEMP_FILE
   manifest_for "$generic_image" "$version" "$generic_manifest"
 
   for architecture in amd64 arm64; do
     docker_arch=$(platform_name "$architecture")
     source_image=$(arch_image_name "$owner" "$image_name" "$architecture")
-    arch_manifest=$(mktemp)
+    new_temp_file
+    arch_manifest=$TEMP_FILE
     manifest_for "$source_image" "$version" "$arch_manifest"
-    expected_digest=$(platform_digest "$arch_manifest" "$architecture")
-    actual_digest=$(platform_digest "$generic_manifest" "$architecture")
+    expected_digest=$(compare_manifest_architecture "$generic_manifest" "$arch_manifest" \
+      "$architecture" "Versioned ${generic_image}:${version}")
     rm -f "$arch_manifest"
-    if [[ "$actual_digest" != "$expected_digest" ]]; then
-      rm -f "$generic_manifest"
-      echo "Manifest digest mismatch for linux/${architecture}" >&2
-      return 1
-    fi
-    verify_architecture_revision "$source_image" "$version" "$docker_arch" "$expected_revision"
+    verify_image_revision "${source_image}@${expected_digest}" "$docker_arch" "$expected_revision"
+    write_output "${architecture}_digest" "$expected_digest"
   done
   rm -f "$generic_manifest"
 }
@@ -193,39 +213,51 @@ verify_versioned_manifest() {
 promote_stable_latest() {
   local owner="$1"
   local image_name="$2"
-  local version="$3"
-  local expected_revision="$4"
+  local expected_revision="$3"
+  local amd64_digest="$4"
+  local arm64_digest="$5"
   local generic_image
   local amd64_image
   local arm64_image
   local arch
-  local source_image
-  local version_manifest
   local latest_manifest
+  local expected_digest
+  local actual_digest
 
   generic_image=$(generic_image_name "$owner" "$image_name")
   amd64_image=$(arch_image_name "$owner" "$image_name" amd64)
   arm64_image=$(arch_image_name "$owner" "$image_name" arm64)
+  for expected_digest in "$amd64_digest" "$arm64_digest"; do
+    if [[ ! "$expected_digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+      echo "Invalid verified image digest: ${expected_digest}" >&2
+      return 1
+    fi
+  done
 
-  docker buildx imagetools create --tag "${amd64_image}:latest" "${amd64_image}:${version}"
-  verify_architecture_revision "$amd64_image" latest amd64 "$expected_revision"
-  docker buildx imagetools create --tag "${arm64_image}:latest" "${arm64_image}:${version}"
-  verify_architecture_revision "$arm64_image" latest arm64 "$expected_revision"
+  docker buildx imagetools create --tag "${amd64_image}:latest" "${amd64_image}@${amd64_digest}"
+  verify_image_revision "${amd64_image}@${amd64_digest}" amd64 "$expected_revision"
+  docker buildx imagetools create --tag "${arm64_image}:latest" "${arm64_image}@${arm64_digest}"
+  verify_image_revision "${arm64_image}@${arm64_digest}" arm64 "$expected_revision"
   docker buildx imagetools create --tag "${generic_image}:latest" \
-    "${amd64_image}:${version}" "${arm64_image}:${version}"
+    "${amd64_image}@${amd64_digest}" "${arm64_image}@${arm64_digest}"
 
-  version_manifest=$(mktemp)
-  latest_manifest=$(mktemp)
-  manifest_for "$generic_image" "$version" "$version_manifest"
+  new_temp_file
+  latest_manifest=$TEMP_FILE
   manifest_for "$generic_image" latest "$latest_manifest"
   for arch in amd64 arm64; do
-    if [[ "$(platform_digest "$version_manifest" "$arch")" != "$(platform_digest "$latest_manifest" "$arch")" ]]; then
-      rm -f "$version_manifest" "$latest_manifest"
+    if [[ "$arch" == amd64 ]]; then
+      expected_digest="$amd64_digest"
+    else
+      expected_digest="$arm64_digest"
+    fi
+    actual_digest=$(platform_digest "$latest_manifest" "$arch")
+    if [[ "$actual_digest" != "$expected_digest" ]]; then
+      rm -f "$latest_manifest"
       echo "Promoted generic latest does not match verified linux/${arch}" >&2
       return 1
     fi
   done
-  rm -f "$version_manifest" "$latest_manifest"
+  rm -f "$latest_manifest"
 }
 
 main() {
@@ -242,5 +274,6 @@ main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap cleanup_temp_files EXIT
   main "$@"
 fi
