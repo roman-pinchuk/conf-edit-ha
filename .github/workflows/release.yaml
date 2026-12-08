@@ -24,6 +24,8 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version: ${{ steps.extract_version.outputs.version }}
       is_prerelease: ${{ steps.extract_version.outputs.is_prerelease }}
+      previous_tag: ${{ steps.changelog.outputs.previous_tag }}
+      commit_count: ${{ steps.changelog.outputs.commit_count }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -83,6 +85,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Generate changelog
+        id: changelog
         run: |
           if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
             TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+-'
@@ -135,6 +138,9 @@ jobs:
               echo "$OTHER" | sed 's/^[a-f0-9]*\s*//' | sed 's/^/- /'
             fi
           } > changelog.md
+          echo "previous_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          COMMIT_COUNT=$(grep -c . <<< "$LOG" || true)
+          echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
 
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## Release Preview
@@ -142,7 +148,7 @@ jobs:
           **Tag:** \`${{ github.ref_name }}\`
           **Version:** \`${{ env.VERSION }}\`
           **Previous tag:** \`$PREV_TAG\`
-          **Commits:** $(echo "$LOG" | wc -l | tr -d ' ')
+          **Commits:** $COMMIT_COUNT
 
           ### Changelog
           EOF
@@ -234,26 +240,8 @@ jobs:
           VERSION: ${{ needs.init.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
-          PLATFORM=linux/amd64
-          if [[ "$ARCH" == "aarch64" ]]; then
-            PLATFORM=linux/arm64
-          fi
-
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>inspect-error.log; then
-            docker pull --platform "$PLATFORM" "$IMAGE:$VERSION"
-            IMAGE_REVISION=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE:$VERSION")
-            if [[ "$IMAGE_REVISION" != "$GITHUB_SHA" ]]; then
-              echo "Refusing to overwrite $IMAGE:$VERSION: it belongs to '$IMAGE_REVISION', not '$GITHUB_SHA'"
-              exit 1
-            fi
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          elif grep -Eqi 'not found|manifest unknown|name unknown' inspect-error.log; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            cat inspect-error.log
-            echo "Could not determine whether the versioned image exists"
-            exit 1
-          fi
+          bash .github/scripts/release-images.sh check-architecture \
+            "$IMAGE" "$VERSION" "$ARCH" "$GITHUB_SHA"
 
       - name: Build and push image
         if: steps.existing.outputs.build == 'true'
@@ -273,10 +261,17 @@ jobs:
     name: Publish multi-arch manifest
     needs: [init, build]
     runs-on: ubuntu-latest
+    outputs:
+      amd64_digest: ${{ steps.verify.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.verify.outputs.arm64_digest }}
+      index_digest: ${{ steps.verify.outputs.index_digest }}
     permissions:
+      contents: read
       id-token: write
       packages: write
     steps:
+      - uses: actions/checkout@v6
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -293,30 +288,8 @@ jobs:
           VERSION: ${{ needs.init.outputs.version }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
         run: |
-          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
-          if docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" > generic-manifest.json 2>inspect-error.log; then
-            for arch in amd64 arm64; do
-              if [[ "$arch" == "amd64" ]]; then
-                source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
-              else
-                source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
-              fi
-              expected=$(docker buildx imagetools inspect --raw "$source_image:$VERSION" \
-                | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("architecture image missing or ambiguous") end')
-              actual=$(jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("manifest architecture missing or ambiguous") end' generic-manifest.json)
-              if [[ "$actual" != "$expected" ]]; then
-                echo "Existing $GENERIC_IMAGE:$VERSION does not match the verified $arch image"
-                exit 1
-              fi
-            done
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-          elif grep -Eqi 'not found|manifest unknown|name unknown' inspect-error.log; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            cat inspect-error.log
-            echo "Could not determine whether the versioned manifest exists"
-            exit 1
-          fi
+          bash .github/scripts/release-images.sh check-manifest \
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$VERSION"
 
       - name: Publish versioned multi-arch manifest
         if: steps.existing.outputs.publish == 'true'
@@ -328,31 +301,12 @@ jobs:
           image-tags: ${{ needs.init.outputs.version }}
 
       - name: Verify versioned manifest and image revisions
+        id: verify
         env:
           VERSION: ${{ needs.init.outputs.version }}
         run: |
-          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
-          for arch in amd64 arm64; do
-            if [[ "$arch" == "amd64" ]]; then
-              source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
-              docker_arch=amd64
-            else
-              source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
-              docker_arch=arm64
-            fi
-            expected=$(docker buildx imagetools inspect --raw "$source_image:$VERSION" \
-              | jq -er --arg arch "$docker_arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("architecture image missing or ambiguous") end')
-            actual=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" \
-              | jq -er --arg arch "$docker_arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("manifest architecture missing or ambiguous") end')
-            [[ "$actual" == "$expected" ]] || { echo "Manifest digest mismatch for $docker_arch"; exit 1; }
-
-            docker pull --platform "linux/$docker_arch" "$source_image:$VERSION"
-            image_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$source_image:$VERSION")
-            [[ "$image_revision" == "$GITHUB_SHA" ]] || {
-              echo "Image $source_image:$VERSION has unexpected source revision '$image_revision'"
-              exit 1
-            }
-          done
+          bash .github/scripts/release-images.sh verify-manifest \
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$VERSION" "$GITHUB_SHA"
 
   github-release:
     name: Create GitHub Release
@@ -391,6 +345,27 @@ jobs:
             fi
             gh release create "${RELEASE_ARGS[@]}"
           fi
+
+      - name: Release Summary
+        env:
+          PREVIOUS_TAG: ${{ needs.init.outputs.previous_tag }}
+          COMMIT_COUNT: ${{ needs.init.outputs.commit_count }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Release ${{ github.ref_name }}
+
+          **Previous tag:** \`$PREVIOUS_TAG\`
+          **Commits:** $COMMIT_COUNT
+
+          ### What was released
+          - ✅ Version \`${GITHUB_REF_NAME#v}\` tagged and released
+          - ✅ GitHub Release created at [${{ github.ref_name }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }})
+          - ✅ Multi-arch Docker images built and verified for \`linux/amd64\` and \`linux/arm64\`
+          - ✅ Frontend bundled and add-on lint passed
+
+          ### Release notes
+          EOF
+          cat changelog.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Bump version and update changelog on release channel
         env:
@@ -448,41 +423,17 @@ jobs:
             git push origin "$TARGET_BRANCH"
           fi
 
-      - name: Release Summary
-        run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME"^ 2>/dev/null || echo "")
-          if [ -z "$PREV_TAG" ]; then
-            LOG=$(git log --oneline --no-merges HEAD)
-          else
-            LOG=$(git log --oneline --no-merges "$PREV_TAG"..HEAD)
-          fi
-
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          ## Release ${{ github.ref_name }}
-
-          ### What was released
-          - ✅ Version \`${GITHUB_REF_NAME#v}\` tagged and released
-          - ✅ GitHub Release created at [${{ github.ref_name }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }})
-          - ✅ Multi-arch Docker images built and pushed to \`ghcr.io/${{ github.repository_owner }}\`
-            - \`linux/amd64\`
-            - \`linux/arm64\`
-          - ✅ Frontend bundled and verified
-          - ✅ Add-on lint passed
-
-          ### Commits since last release
-          EOF
-          while IFS= read -r line; do
-            printf '    %s\n' "$line"
-          done <<< "$LOG" >> "$GITHUB_STEP_SUMMARY"
-
   promote-stable-latest:
     name: Promote stable latest tags
     needs: [init, manifest, github-release]
     if: needs.init.outputs.is_prerelease == 'false'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v6
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -495,38 +446,10 @@ jobs:
 
       - name: Promote verified versioned images to latest
         env:
-          VERSION: ${{ needs.init.outputs.version }}
+          AMD64_DIGEST: ${{ needs.manifest.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.manifest.outputs.arm64_digest }}
+          INDEX_DIGEST: ${{ needs.manifest.outputs.index_digest }}
         run: |
-          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
-          AMD64_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
-          AARCH64_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
-
-          docker buildx imagetools create --tag "$AMD64_IMAGE:latest" "$AMD64_IMAGE:$VERSION"
-          docker buildx imagetools create --tag "$AARCH64_IMAGE:latest" "$AARCH64_IMAGE:$VERSION"
-          docker buildx imagetools create --tag "$GENERIC_IMAGE:latest" \
-            "$AMD64_IMAGE:$VERSION" "$AARCH64_IMAGE:$VERSION"
-
-          for arch in amd64 arm64; do
-            if [[ "$arch" == "amd64" ]]; then
-              source_image="$AMD64_IMAGE"
-            else
-              source_image="$AARCH64_IMAGE"
-            fi
-            docker pull --platform "linux/$arch" "$source_image:latest"
-            image_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$source_image:latest")
-            [[ "$image_revision" == "$GITHUB_SHA" ]] || {
-              echo "Promoted $source_image:latest has unexpected source revision '$image_revision'"
-              exit 1
-            }
-          done
-
-          for arch in amd64 arm64; do
-            version_digest=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" \
-              | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("versioned manifest architecture missing or ambiguous") end')
-            latest_digest=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:latest" \
-              | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("latest manifest architecture missing or ambiguous") end')
-            [[ "$latest_digest" == "$version_digest" ]] || {
-              echo "Promoted generic latest does not match verified $arch version image"
-              exit 1
-            }
-          done
+          bash .github/scripts/release-images.sh promote-latest \
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$GITHUB_SHA" \
+            "$AMD64_DIGEST" "$ARM64_DIGEST" "$INDEX_DIGEST"
