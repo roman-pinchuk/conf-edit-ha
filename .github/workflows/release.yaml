@@ -285,7 +285,7 @@ jobs:
           cp CHANGELOG.md conf-edit-ha/CHANGELOG.md
           
           sed -i "s/^version:.*/version: \"${VERSION}\"/" conf-edit-ha/config.yaml
-          git add conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
+          git add repository.yaml conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
           if ! git diff --cached --quiet; then
             git commit -m "chore: release ${VERSION} [skip ci]"
             git push origin "$TARGET_BRANCH"
