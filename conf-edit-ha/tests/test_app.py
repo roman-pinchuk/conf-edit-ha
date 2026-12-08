@@ -39,6 +39,43 @@ class BuildFileTreeTests(unittest.TestCase):
 
             self.assertEqual(tree, [])
 
+    def test_shows_only_supported_symlinks_and_stops_directory_cycles(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / 'config'
+            root.mkdir()
+            real_dir = root / 'real'
+            real_dir.mkdir()
+            (real_dir / 'inside.yaml').write_text('inside: true', encoding='utf-8')
+            (root / 'relative-file.yaml').symlink_to('real/inside.yaml')
+            (root / 'absolute-file.yaml').symlink_to(real_dir / 'inside.yaml')
+            (root / 'broken-file.yaml').symlink_to('missing.yaml')
+            (root / 'relative-dir').symlink_to('real', target_is_directory=True)
+            (root / 'absolute-dir').symlink_to(real_dir, target_is_directory=True)
+            (root / 'outside-dir').symlink_to(
+                Path(temp_dir) / 'outside', target_is_directory=True)
+            (real_dir / 'parent-loop').symlink_to('..', target_is_directory=True)
+            Path(temp_dir, 'outside').mkdir()
+            (Path(temp_dir) / 'outside' / 'secret.yaml').write_text(
+                'secret: true', encoding='utf-8')
+
+            tree = build_file_tree(root)
+            top_level_names = {node['name'] for node in tree}
+            relative_dir = next(node for node in tree if node['name'] == 'relative-dir')
+            real_node = next(node for node in tree if node['name'] == 'real')
+            parent_loop = next(
+                node for node in real_node['children'] if node['name'] == 'parent-loop')
+
+            self.assertIn('relative-file.yaml', top_level_names)
+            self.assertIn('relative-dir', top_level_names)
+            self.assertNotIn('absolute-file.yaml', top_level_names)
+            self.assertNotIn('absolute-dir', top_level_names)
+            self.assertNotIn('broken-file.yaml', top_level_names)
+            self.assertNotIn('outside-dir', top_level_names)
+            self.assertEqual(
+                [node['name'] for node in relative_dir['children']],
+                ['parent-loop', 'inside.yaml'])
+            self.assertEqual(parent_loop['children'], [])
+
 
 class SecurityBehaviorTests(unittest.TestCase):
     def setUp(self):

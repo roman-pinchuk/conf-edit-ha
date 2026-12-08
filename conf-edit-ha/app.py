@@ -84,16 +84,15 @@ class OpenHow(ctypes.Structure):
     ]
 
 
-def resolve_beneath(root_fd, filename):
-    """Get the canonical path from a kernel-confined lookup."""
+def open_beneath(root_fd, filename, flags=os.O_PATH | os.O_CLOEXEC):
+    """Open a path while the kernel confines resolution beneath root_fd."""
     syscall_number = OPENAT2_SYSCALL.get(platform.machine())
     if platform.system() != 'Linux' or syscall_number is None:
         raise OSError(errno.ENOSYS, 'Confined file lookup is unavailable')
 
     syscall = ctypes.CDLL(None, use_errno=True).syscall
     syscall.restype = ctypes.c_long
-    how = OpenHow(
-        os.O_PATH | os.O_CLOEXEC, 0, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)
+    how = OpenHow(flags, 0, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)
     fd = syscall(
         syscall_number, root_fd, os.fsencode(filename),
         ctypes.byref(how), ctypes.sizeof(how))
@@ -103,6 +102,12 @@ def resolve_beneath(root_fd, filename):
             raise PermissionError('Path escapes the config directory or uses an unsupported symlink')
         raise OSError(error, os.strerror(error))
 
+    return fd
+
+
+def resolve_beneath(root_fd, filename):
+    """Get the canonical path from a kernel-confined lookup."""
+    fd = open_beneath(root_fd, filename)
     try:
         return Path(os.readlink(f'/proc/self/fd/{fd}'))
     finally:
@@ -354,51 +359,92 @@ def validate_config():
 
 
 def build_file_tree(root_path, current_path=None):
-    """Recursively build a tree structure of files and directories"""
-    if current_path is None:
-        current_path = root_path
-
-    tree = []
+    """Build a tree of supported files without following unsafe symlinks."""
+    config_root = Path(root_path).resolve()
+    root_fd = os.open(config_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    current_fd = root_fd
 
     try:
-        items = sorted(current_path.iterdir(), key=lambda x: (not x.is_dir(), x.name))
+        if current_path is not None:
+            relative_current = Path(current_path).relative_to(root_path)
+            current_fd = open_beneath(
+                root_fd,
+                str(relative_current),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 
-        for item in items:
-            # Keep hidden configuration entries visible, but skip directories
-            # that are not useful to edit and may contain large build metadata.
-            if item.name in ['.git', '__pycache__', 'node_modules']:
-                continue
-
-            relative_path = str(item.relative_to(root_path))
-            resolved_item = item.resolve()
-            try:
-                resolved_item.relative_to(root_path.resolve())
-            except ValueError:
-                continue
-
-            if item.is_dir():
-                # It's a directory
-                node = {
-                    'name': item.name,
-                    'path': relative_path,
-                    'type': 'directory',
-                    'children': build_file_tree(root_path, item)
-                }
-                tree.append(node)
-            elif item.is_file() and item.suffix.lower() in SUPPORTED_FILE_EXTENSIONS:
-                # It's a supported text file
-                node = {
-                    'name': item.name,
-                    'path': relative_path,
-                    'type': 'file',
-                    'size': item.stat().st_size,
-                    'modified': datetime.fromtimestamp(item.stat().st_mtime).isoformat()
-                }
-                tree.append(node)
+        current_stat = os.fstat(current_fd)
+        ancestors = {(current_stat.st_dev, current_stat.st_ino)}
+        return _build_file_tree(root_fd, current_fd, Path('.'), ancestors)
     except PermissionError:
-        pass
+        return []
+    finally:
+        if current_fd != root_fd:
+            os.close(current_fd)
+        os.close(root_fd)
 
-    return tree
+
+def _build_file_tree(root_fd, directory_fd, relative_directory, ancestors):
+    """Build one directory level using descriptors opened beneath root_fd."""
+    nodes = []
+    try:
+        with os.scandir(os.dup(directory_fd)) as entries:
+            entry_names = sorted(
+                (entry.name for entry in entries),
+                key=lambda name: name)
+    except OSError:
+        return nodes
+
+    for name in entry_names:
+        if name in {'.git', '__pycache__', 'node_modules'}:
+            continue
+
+        relative_path = relative_directory / name
+        try:
+            entry_fd = open_beneath(root_fd, str(relative_path))
+        except (OSError, PermissionError):
+            # Absolute, broken, escaping, or looping symlinks are not editable.
+            continue
+
+        try:
+            entry_stat = os.fstat(entry_fd)
+            display_path = str(relative_path)
+            if stat.S_ISDIR(entry_stat.st_mode):
+                identity = (entry_stat.st_dev, entry_stat.st_ino)
+                if identity in ancestors:
+                    children = []
+                else:
+                    directory_fd = open_beneath(
+                        root_fd,
+                        str(relative_path),
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        children = _build_file_tree(
+                            root_fd,
+                            directory_fd,
+                            relative_path,
+                            ancestors | {identity})
+                    finally:
+                        os.close(directory_fd)
+                nodes.append({
+                    'name': name,
+                    'path': display_path,
+                    'type': 'directory',
+                    'children': children,
+                })
+            elif (stat.S_ISREG(entry_stat.st_mode)
+                  and Path(name).suffix.lower() in SUPPORTED_FILE_EXTENSIONS):
+                nodes.append({
+                    'name': name,
+                    'path': display_path,
+                    'type': 'file',
+                    'size': entry_stat.st_size,
+                    'modified': datetime.fromtimestamp(entry_stat.st_mtime).isoformat(),
+                })
+        finally:
+            os.close(entry_fd)
+
+    return sorted(nodes, key=lambda node: (
+        node['type'] != 'directory', node['name']))
 
 
 @app.route('/api/files')
