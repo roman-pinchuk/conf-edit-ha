@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ contains(github.ref_name, '-') && 'beta' || 'stable' }}
+  cancel-in-progress: false
+
 env:
   ARCHITECTURES: '["amd64", "aarch64"]'
   IMAGE_NAME: conf-edit-ha
@@ -14,11 +18,11 @@ jobs:
     name: Initialize build
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: read
+      contents: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version: ${{ steps.extract_version.outputs.version }}
-      image_tags: ${{ steps.extract_version.outputs.image_tags }}
       is_prerelease: ${{ steps.extract_version.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v6
@@ -28,44 +32,75 @@ jobs:
       - name: Extract version from tag
         id: extract_version
         run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Release tag must be vMAJOR.MINOR.PATCH with an optional prerelease suffix"
+            exit 1
+          fi
+
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "$VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
+            CHANNEL_BRANCH=beta
           else
             IS_PRERELEASE="false"
+            CHANNEL_BRANCH=main
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
-          {
-            echo "image_tags<<IMAGE_TAGS"
-            echo "$VERSION"
-            if [[ "$IS_PRERELEASE" == "false" ]]; then
-              echo "latest"
-            fi
-            echo "IMAGE_TAGS"
-          } >> $GITHUB_OUTPUT
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            if git ls-remote --exit-code --heads origin beta >/dev/null 2>&1; then
-              git fetch origin beta
-              BETA_SHA=$(git rev-parse origin/beta)
-              if [[ "$GITHUB_SHA" != "$BETA_SHA" ]]; then
-                echo "Prerelease tags must point to the current beta branch head"
-                exit 1
-              fi
-            fi
+          git fetch origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/beta:refs/remotes/origin/beta' \
+            --tags
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$CHANNEL_BRANCH"; then
+            echo "Release tags must point to a commit on the $CHANNEL_BRANCH branch"
+            exit 1
           fi
+
+          CHANNEL_VERSION=$(git show "origin/$CHANNEL_BRANCH:conf-edit-ha/config.yaml" \
+            | sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' \
+            | head -n 1)
+          if [[ -z "$CHANNEL_VERSION" ]]; then
+            echo "Could not read the advertised version from $CHANNEL_BRANCH"
+            exit 1
+          fi
+          NEWEST_VERSION=$(printf 'v%s\n%s\n' "$CHANNEL_VERSION" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+          if [[ "$NEWEST_VERSION" != "$GITHUB_REF_NAME" && "$CHANNEL_VERSION" != "$VERSION" ]]; then
+            echo "Refusing stale release $GITHUB_REF_NAME; $CHANNEL_BRANCH already advertises $CHANNEL_VERSION"
+            exit 1
+          fi
+
+          BUILDER_RUNS=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/builder.yaml/runs?head_sha=${GITHUB_SHA}&per_page=100" \
+            | jq -r --arg branch "$CHANNEL_BRANCH" \
+              '.workflow_runs[] | select(.event == "push" and .head_branch == $branch and .conclusion == "success") | .head_sha')
+          if ! grep -Fx "$GITHUB_SHA" <<< "$BUILDER_RUNS" >/dev/null; then
+            echo "A successful Builder run with passing tests on $CHANNEL_BRANCH is required for $GITHUB_SHA"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Generate changelog
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME"^ 2>/dev/null || echo "")
+          if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
+            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+-'
+          else
+            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          fi
+
+          PREV_TAG=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
+            | grep -E "$TAG_PATTERN" \
+            | grep -Fxv "$GITHUB_REF_NAME" \
+            | sort -V \
+            | tail -n 1 || true)
 
           if [ -z "$PREV_TAG" ]; then
-            LOG=$(git log --oneline --no-merges HEAD)
+            LOG=$(git log --oneline --no-merges "$GITHUB_SHA")
             PREV_TAG="(initial release)"
           else
-            LOG=$(git log --oneline --no-merges "$PREV_TAG"..HEAD)
+            LOG=$(git log --oneline --no-merges "$PREV_TAG".."$GITHUB_SHA")
           fi
 
           {
@@ -101,7 +136,7 @@ jobs:
             fi
           } > changelog.md
 
-          cat >> $GITHUB_STEP_SUMMARY <<EOF
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## Release Preview
 
           **Tag:** \`${{ github.ref_name }}\`
@@ -111,7 +146,7 @@ jobs:
 
           ### Changelog
           EOF
-          cat changelog.md >> $GITHUB_STEP_SUMMARY
+          cat changelog.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload changelog
         uses: actions/upload-artifact@v7
@@ -162,6 +197,7 @@ jobs:
     needs: init
     runs-on: ${{ matrix.os }}
     permissions:
+      contents: read
       id-token: write
       packages: write
     strategy:
@@ -169,6 +205,16 @@ jobs:
       matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download frontend build
         uses: actions/download-artifact@v8
@@ -181,14 +227,45 @@ jobs:
           sed -i "s/^version:.*/version: \"${GITHUB_REF_NAME#v}\"/" conf-edit-ha/config.yaml
           grep "^version:" conf-edit-ha/config.yaml
 
+      - name: Check existing versioned image
+        id: existing
+        env:
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.init.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          PLATFORM=linux/amd64
+          if [[ "$ARCH" == "aarch64" ]]; then
+            PLATFORM=linux/arm64
+          fi
+
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>inspect-error.log; then
+            docker pull --platform "$PLATFORM" "$IMAGE:$VERSION"
+            IMAGE_REVISION=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE:$VERSION")
+            if [[ "$IMAGE_REVISION" != "$GITHUB_SHA" ]]; then
+              echo "Refusing to overwrite $IMAGE:$VERSION: it belongs to '$IMAGE_REVISION', not '$GITHUB_SHA'"
+              exit 1
+            fi
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif grep -Eqi 'not found|manifest unknown|name unknown' inspect-error.log; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            cat inspect-error.log
+            echo "Could not determine whether the versioned image exists"
+            exit 1
+          fi
+
       - name: Build and push image
+        if: steps.existing.outputs.build == 'true'
         uses: home-assistant/builder/actions/build-image@2026.03.2
         with:
           arch: ${{ matrix.arch }}
           context: ./conf-edit-ha
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image: ${{ matrix.image }}
-          image-tags: ${{ needs.init.outputs.image_tags }}
+          image-tags: ${{ needs.init.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
           push: "true"
           version: ${{ needs.init.outputs.version }}
 
@@ -200,13 +277,82 @@ jobs:
       id-token: write
       packages: write
     steps:
-      - name: Publish multi-arch manifest
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check existing versioned manifest
+        id: existing
+        env:
+          VERSION: ${{ needs.init.outputs.version }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
+          if docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" > generic-manifest.json 2>inspect-error.log; then
+            for arch in amd64 arm64; do
+              if [[ "$arch" == "amd64" ]]; then
+                source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
+              else
+                source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
+              fi
+              expected=$(docker buildx imagetools inspect --raw "$source_image:$VERSION" \
+                | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("architecture image missing or ambiguous") end')
+              actual=$(jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("manifest architecture missing or ambiguous") end' generic-manifest.json)
+              if [[ "$actual" != "$expected" ]]; then
+                echo "Existing $GENERIC_IMAGE:$VERSION does not match the verified $arch image"
+                exit 1
+              fi
+            done
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif grep -Eqi 'not found|manifest unknown|name unknown' inspect-error.log; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            cat inspect-error.log
+            echo "Could not determine whether the versioned manifest exists"
+            exit 1
+          fi
+
+      - name: Publish versioned multi-arch manifest
+        if: steps.existing.outputs.publish == 'true'
         uses: home-assistant/builder/actions/publish-multi-arch-manifest@2026.03.2
         with:
           architectures: ${{ env.ARCHITECTURES }}
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image-name: ${{ env.IMAGE_NAME }}
-          image-tags: ${{ needs.init.outputs.image_tags }}
+          image-tags: ${{ needs.init.outputs.version }}
+
+      - name: Verify versioned manifest and image revisions
+        env:
+          VERSION: ${{ needs.init.outputs.version }}
+        run: |
+          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
+          for arch in amd64 arm64; do
+            if [[ "$arch" == "amd64" ]]; then
+              source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
+              docker_arch=amd64
+            else
+              source_image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
+              docker_arch=arm64
+            fi
+            expected=$(docker buildx imagetools inspect --raw "$source_image:$VERSION" \
+              | jq -er --arg arch "$docker_arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("architecture image missing or ambiguous") end')
+            actual=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" \
+              | jq -er --arg arch "$docker_arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("manifest architecture missing or ambiguous") end')
+            [[ "$actual" == "$expected" ]] || { echo "Manifest digest mismatch for $docker_arch"; exit 1; }
+
+            docker pull --platform "linux/$docker_arch" "$source_image:$VERSION"
+            image_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$source_image:$VERSION")
+            [[ "$image_revision" == "$GITHUB_SHA" ]] || {
+              echo "Image $source_image:$VERSION has unexpected source revision '$image_revision'"
+              exit 1
+            }
+          done
 
   github-release:
     name: Create GitHub Release
@@ -230,13 +376,21 @@ jobs:
           GH_TOKEN: ${{ secrets.ADMIN_PAT }}
           IS_PRERELEASE: ${{ needs.init.outputs.is_prerelease }}
         run: |
-          RELEASE_ARGS=("$GITHUB_REF_NAME"
-            --title "$GITHUB_REF_NAME" \
-            --notes-file changelog.md)
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            RELEASE_ARGS+=(--prerelease)
+          if gh release view "$GITHUB_REF_NAME" --json tagName,isPrerelease >/tmp/existing-release.json 2>/dev/null; then
+            EXISTING_PRERELEASE=$(jq -r '.isPrerelease' /tmp/existing-release.json)
+            if [[ "$EXISTING_PRERELEASE" != "$IS_PRERELEASE" ]]; then
+              echo "Existing GitHub Release has an unexpected prerelease status"
+              exit 1
+            fi
+          else
+            RELEASE_ARGS=("$GITHUB_REF_NAME"
+              --title "$GITHUB_REF_NAME"
+              --notes-file changelog.md)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_ARGS[@]}"
           fi
-          gh release create "${RELEASE_ARGS[@]}"
 
       - name: Bump version and update changelog on release channel
         env:
@@ -247,7 +401,7 @@ jobs:
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             TARGET_BRANCH=beta
             if git ls-remote --exit-code --heads origin beta >/dev/null 2>&1; then
-              git fetch origin beta
+              git fetch origin '+refs/heads/beta:refs/remotes/origin/beta'
               git checkout -B beta origin/beta
             else
               # The first beta branch is created only after the versioned images
@@ -259,33 +413,36 @@ jobs:
             sed -i 's/^panel_title:.*/panel_title: "Config Editor Beta"/' conf-edit-ha/config.yaml
           else
             TARGET_BRANCH=main
-            git fetch origin main
+            git fetch origin '+refs/heads/main:refs/remotes/origin/main'
             git checkout -B main origin/main
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           
           DATE=$(git log -1 --format=%cs "$GITHUB_REF_NAME")
-          sed -i "1s/.*/## [$VERSION] - $DATE/" changelog.md
-          echo "" >> changelog.md
-          
-          awk '
-            /^## \[/ && !inserted {
-              system("cat changelog.md")
-              inserted=1
-            }
-            {print}
-            END {
-              if (!inserted) system("cat changelog.md")
-            }
-          ' CHANGELOG.md > CHANGELOG.tmp
-          mv CHANGELOG.tmp CHANGELOG.md
+          RELEASE_HEADING="## [$VERSION] - $DATE"
+          if ! grep -Fqx "$RELEASE_HEADING" CHANGELOG.md; then
+            sed -i "1s/.*/$RELEASE_HEADING/" changelog.md
+            echo "" >> changelog.md
+
+            awk '
+              /^## \[/ && !inserted {
+                system("cat changelog.md")
+                inserted=1
+              }
+              {print}
+              END {
+                if (!inserted) system("cat changelog.md")
+              }
+            ' CHANGELOG.md > CHANGELOG.tmp
+            mv CHANGELOG.tmp CHANGELOG.md
+          fi
           
           # Copy to add-on folder so Home Assistant UI shows the latest changelog
           cp CHANGELOG.md conf-edit-ha/CHANGELOG.md
           
           sed -i "s/^version:.*/version: \"${VERSION}\"/" conf-edit-ha/config.yaml
-          git add conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
+          git add repository.yaml conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
           if ! git diff --cached --quiet; then
             git commit -m "chore: release ${VERSION} [skip ci]"
             git push origin "$TARGET_BRANCH"
@@ -300,7 +457,7 @@ jobs:
             LOG=$(git log --oneline --no-merges "$PREV_TAG"..HEAD)
           fi
 
-          cat >> $GITHUB_STEP_SUMMARY <<'EOF'
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           ## Release ${{ github.ref_name }}
 
           ### What was released
@@ -314,4 +471,62 @@ jobs:
 
           ### Commits since last release
           EOF
-          echo "$LOG" | sed 's/^/    /' >> $GITHUB_STEP_SUMMARY
+          while IFS= read -r line; do
+            printf '    %s\n' "$line"
+          done <<< "$LOG" >> "$GITHUB_STEP_SUMMARY"
+
+  promote-stable-latest:
+    name: Promote stable latest tags
+    needs: [init, manifest, github-release]
+    if: needs.init.outputs.is_prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote verified versioned images to latest
+        env:
+          VERSION: ${{ needs.init.outputs.version }}
+        run: |
+          GENERIC_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}"
+          AMD64_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-${IMAGE_NAME}"
+          AARCH64_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-${IMAGE_NAME}"
+
+          docker buildx imagetools create --tag "$AMD64_IMAGE:latest" "$AMD64_IMAGE:$VERSION"
+          docker buildx imagetools create --tag "$AARCH64_IMAGE:latest" "$AARCH64_IMAGE:$VERSION"
+          docker buildx imagetools create --tag "$GENERIC_IMAGE:latest" \
+            "$AMD64_IMAGE:$VERSION" "$AARCH64_IMAGE:$VERSION"
+
+          for arch in amd64 arm64; do
+            if [[ "$arch" == "amd64" ]]; then
+              source_image="$AMD64_IMAGE"
+            else
+              source_image="$AARCH64_IMAGE"
+            fi
+            docker pull --platform "linux/$arch" "$source_image:latest"
+            image_revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$source_image:latest")
+            [[ "$image_revision" == "$GITHUB_SHA" ]] || {
+              echo "Promoted $source_image:latest has unexpected source revision '$image_revision'"
+              exit 1
+            }
+          done
+
+          for arch in amd64 arm64; do
+            version_digest=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:$VERSION" \
+              | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("versioned manifest architecture missing or ambiguous") end')
+            latest_digest=$(docker buildx imagetools inspect --raw "$GENERIC_IMAGE:latest" \
+              | jq -er --arg arch "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length == 1 then .[0] else error("latest manifest architecture missing or ambiguous") end')
+            [[ "$latest_digest" == "$version_digest" ]] || {
+              echo "Promoted generic latest does not match verified $arch version image"
+              exit 1
+            }
+          done
