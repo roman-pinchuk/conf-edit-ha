@@ -73,7 +73,7 @@ jobs:
             fi
 
             PREVIOUS_PRERELEASE=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-beta[0-9A-Za-z.-]*$' \
               | grep -Fxv "$GITHUB_REF_NAME" \
               | sort -V \
               | tail -n 1 || true)
@@ -107,7 +107,7 @@ jobs:
         id: changelog
         run: |
           if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
-            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+-'
+            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+-beta[0-9A-Za-z.-]*$'
           else
             TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+$'
           fi
@@ -118,7 +118,7 @@ jobs:
             | sort -V \
             | tail -n 1 || true)
 
-          if [[ -z "$PREV_TAG" && "$TAG_PATTERN" == *- ]]; then
+          if [[ -z "$PREV_TAG" && "${GITHUB_REF_NAME#v}" == *-* ]]; then
             PREV_TAG=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
               | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
               | sort -V \
