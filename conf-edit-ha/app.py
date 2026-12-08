@@ -6,7 +6,10 @@ Flask backend with API endpoints for file operations and HA entity discovery
 
 from flask import Flask, jsonify, request, send_from_directory, send_file
 import requests
+import ctypes
+import errno
 import os
+import platform
 import shutil
 import secrets
 import stat
@@ -47,6 +50,9 @@ DEFAULT_SETTINGS = {
 SUPPORTED_FILE_EXTENSIONS = {'.yaml', '.yml', '.json', '.py', '.sh'}
 INGRESS_ONLY = os.getenv('INGRESS_ONLY', '').lower() == 'true'
 INGRESS_PROXY_IP = '172.30.32.2'
+OPENAT2_SYSCALL = {'x86_64': 437, 'aarch64': 437}
+RESOLVE_NO_MAGICLINKS = 0x02
+RESOLVE_BENEATH = 0x08
 
 # Ensure we have the token
 if not TOKEN:
@@ -69,23 +75,105 @@ def restrict_to_ingress():
     return jsonify({'error': 'Access denied'}), 403
 
 
-def create_backup(config_root, resolved):
-    """Atomically back up a file using paths anchored to an open config directory."""
-    relative_path = resolved.relative_to(config_root)
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory_fd = os.open(config_root, directory_flags)
-    temporary_name = None
+class OpenHow(ctypes.Structure):
+    """Linux openat2 argument layout."""
+    _fields_ = [
+        ('flags', ctypes.c_uint64),
+        ('mode', ctypes.c_uint64),
+        ('resolve', ctypes.c_uint64),
+    ]
+
+
+def open_beneath(root_fd, filename, flags=os.O_PATH | os.O_CLOEXEC):
+    """Open a path while the kernel confines resolution beneath root_fd."""
+    syscall_number = OPENAT2_SYSCALL.get(platform.machine())
+    if platform.system() != 'Linux' or syscall_number is None:
+        raise OSError(errno.ENOSYS, 'Confined file lookup is unavailable')
+
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+    how = OpenHow(flags, 0, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)
+    fd = syscall(
+        syscall_number, root_fd, os.fsencode(filename),
+        ctypes.byref(how), ctypes.sizeof(how))
+    if fd < 0:
+        error = ctypes.get_errno()
+        if error in (errno.EXDEV, errno.ELOOP):
+            raise PermissionError('Path escapes the config directory or uses an unsupported symlink')
+        raise OSError(error, os.strerror(error))
+
+    return fd
+
+
+def resolve_beneath(root_fd, filename):
+    """Get the canonical path from a kernel-confined lookup."""
+    fd = open_beneath(root_fd, filename)
+    try:
+        return Path(os.readlink(f'/proc/self/fd/{fd}'))
+    finally:
+        os.close(fd)
+
+
+def resolve_config_file(filename, allow_create=False):
+    """Resolve a requested file and ensure it is within the config directory."""
+    requested_path = Path(filename)
+    if '\x00' in filename or requested_path.is_absolute():
+        raise PermissionError('Invalid file path')
+
+    config_root = Path(CONFIG_DIR).resolve()
+    root_fd = os.open(config_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            resolved = resolve_beneath(root_fd, filename)
+        except FileNotFoundError:
+            if not allow_create or not requested_path.name:
+                raise
+            parent = resolve_beneath(root_fd, str(requested_path.parent))
+            resolved = parent / requested_path.name
+    finally:
+        os.close(root_fd)
 
     try:
-        for directory in relative_path.parts[:-1]:
+        relative_path = resolved.relative_to(config_root)
+    except ValueError as e:
+        raise PermissionError('File path is outside the config directory') from e
+
+    if not relative_path.parts:
+        raise PermissionError('A file path is required')
+
+    if resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
+        raise PermissionError('Unsupported file type')
+
+    return config_root, resolved, relative_path
+
+
+def open_config_parent(config_root, relative_path):
+    """Open the parent directory beneath config_root without following symlinks."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open('/', directory_flags)
+
+    try:
+        for directory in (*Path(config_root).parts[1:], *relative_path.parts[:-1]):
             next_fd = os.open(directory, directory_flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = next_fd
+        return directory_fd
+    except Exception:
+        os.close(directory_fd)
+        raise
 
+
+def create_backup(config_root, resolved):
+    """Atomically back up a file using paths anchored to an open config directory."""
+    relative_path = resolved.relative_to(config_root)
+    directory_fd = open_config_parent(config_root, relative_path)
+    temporary_name = None
+
+    try:
         source_name = relative_path.parts[-1]
         source_fd = os.open(
             source_name,
-            os.O_RDONLY | os.O_NOFOLLOW,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=directory_fd)
         with os.fdopen(source_fd, 'rb') as source_file:
             source_stat = os.fstat(source_file.fileno())
@@ -271,51 +359,92 @@ def validate_config():
 
 
 def build_file_tree(root_path, current_path=None):
-    """Recursively build a tree structure of files and directories"""
-    if current_path is None:
-        current_path = root_path
-
-    tree = []
+    """Build a tree of supported files without following unsafe symlinks."""
+    config_root = Path(root_path).resolve()
+    root_fd = os.open(config_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    current_fd = root_fd
 
     try:
-        items = sorted(current_path.iterdir(), key=lambda x: (not x.is_dir(), x.name))
+        if current_path is not None:
+            relative_current = Path(current_path).relative_to(root_path)
+            current_fd = open_beneath(
+                root_fd,
+                str(relative_current),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 
-        for item in items:
-            # Keep hidden configuration entries visible, but skip directories
-            # that are not useful to edit and may contain large build metadata.
-            if item.name in ['.git', '__pycache__', 'node_modules']:
-                continue
-
-            relative_path = str(item.relative_to(root_path))
-            resolved_item = item.resolve()
-            try:
-                resolved_item.relative_to(root_path.resolve())
-            except ValueError:
-                continue
-
-            if item.is_dir():
-                # It's a directory
-                node = {
-                    'name': item.name,
-                    'path': relative_path,
-                    'type': 'directory',
-                    'children': build_file_tree(root_path, item)
-                }
-                tree.append(node)
-            elif item.is_file() and item.suffix.lower() in SUPPORTED_FILE_EXTENSIONS:
-                # It's a supported text file
-                node = {
-                    'name': item.name,
-                    'path': relative_path,
-                    'type': 'file',
-                    'size': item.stat().st_size,
-                    'modified': datetime.fromtimestamp(item.stat().st_mtime).isoformat()
-                }
-                tree.append(node)
+        current_stat = os.fstat(current_fd)
+        ancestors = {(current_stat.st_dev, current_stat.st_ino)}
+        return _build_file_tree(root_fd, current_fd, Path('.'), ancestors)
     except PermissionError:
-        pass
+        return []
+    finally:
+        if current_fd != root_fd:
+            os.close(current_fd)
+        os.close(root_fd)
 
-    return tree
+
+def _build_file_tree(root_fd, directory_fd, relative_directory, ancestors):
+    """Build one directory level using descriptors opened beneath root_fd."""
+    nodes = []
+    try:
+        with os.scandir(os.dup(directory_fd)) as entries:
+            entry_names = sorted(
+                (entry.name for entry in entries),
+                key=lambda name: name)
+    except OSError:
+        return nodes
+
+    for name in entry_names:
+        if name in {'.git', '__pycache__', 'node_modules'}:
+            continue
+
+        relative_path = relative_directory / name
+        try:
+            entry_fd = open_beneath(root_fd, str(relative_path))
+        except (OSError, PermissionError):
+            # Absolute, broken, escaping, or looping symlinks are not editable.
+            continue
+
+        try:
+            entry_stat = os.fstat(entry_fd)
+            display_path = str(relative_path)
+            if stat.S_ISDIR(entry_stat.st_mode):
+                identity = (entry_stat.st_dev, entry_stat.st_ino)
+                if identity in ancestors:
+                    children = []
+                else:
+                    directory_fd = open_beneath(
+                        root_fd,
+                        str(relative_path),
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        children = _build_file_tree(
+                            root_fd,
+                            directory_fd,
+                            relative_path,
+                            ancestors | {identity})
+                    finally:
+                        os.close(directory_fd)
+                nodes.append({
+                    'name': name,
+                    'path': display_path,
+                    'type': 'directory',
+                    'children': children,
+                })
+            elif (stat.S_ISREG(entry_stat.st_mode)
+                  and Path(name).suffix.lower() in SUPPORTED_FILE_EXTENSIONS):
+                nodes.append({
+                    'name': name,
+                    'path': display_path,
+                    'type': 'file',
+                    'size': entry_stat.st_size,
+                    'modified': datetime.fromtimestamp(entry_stat.st_mtime).isoformat(),
+                })
+        finally:
+            os.close(entry_fd)
+
+    return sorted(nodes, key=lambda node: (
+        node['type'] != 'directory', node['name']))
 
 
 @app.route('/api/files')
@@ -342,27 +471,35 @@ def list_files():
 def read_file(filename):
     """Read the content of a specific file"""
     try:
-        resolved = Path(CONFIG_DIR, filename).resolve()
-        config_root = Path(CONFIG_DIR).resolve()
-        if config_root not in resolved.parents or resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
-            logger.warning("Path validation failed for: %s", filename)
-            return jsonify({'error': 'Access denied'}), 403
-
-        with resolved.open('r', encoding='utf-8') as f:
-            content = f.read()
+        config_root, _, relative_path = resolve_config_file(filename)
+        directory_fd = open_config_parent(config_root, relative_path)
+        try:
+            file_fd = os.open(
+                relative_path.parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd)
+            with os.fdopen(file_fd, 'r', encoding='utf-8') as file_handle:
+                file_stat = os.fstat(file_handle.fileno())
+                if not stat.S_ISREG(file_stat.st_mode):
+                    return jsonify({'error': 'File is not a regular file'}), 400
+                content = file_handle.read()
+        finally:
+            os.close(directory_fd)
 
         return jsonify({
             'filename': filename,
             'content': content,
-            'size': resolved.stat().st_size,
-            'modified': datetime.fromtimestamp(resolved.stat().st_mtime).isoformat()
+            'size': file_stat.st_size,
+            'modified': datetime.fromtimestamp(file_stat.st_mtime).isoformat()
         }), 200
 
+    except PermissionError:
+        logger.warning("Path validation failed or access denied for: %s", filename)
+        return jsonify({
+            'error': 'Access denied; symlinks must be relative and stay inside the config directory'
+        }), 403
     except FileNotFoundError:
         return jsonify({'error': 'File not found'}), 404
-    except PermissionError:
-        logger.error("Permission denied reading file %s", filename)
-        return jsonify({'error': 'Permission denied'}), 403
     except UnicodeDecodeError:
         return jsonify({'error': 'File is not a text file'}), 400
     except OSError as e:
@@ -374,10 +511,8 @@ def read_file(filename):
 def write_file(filename):
     """Write content to a specific file (creates backup first)"""
     try:
-        resolved = Path(CONFIG_DIR, filename).resolve()
-        config_root = Path(CONFIG_DIR).resolve()
-        if config_root not in resolved.parents or resolved.suffix.lower() not in SUPPORTED_FILE_EXTENSIONS:
-            return jsonify({'error': 'Access denied'}), 403
+        config_root, resolved, relative_path = resolve_config_file(
+            filename, allow_create=True)
 
         # Get content from request
         data = request.get_json()
@@ -385,30 +520,59 @@ def write_file(filename):
             return jsonify({'error': 'No content provided'}), 400
 
         content = data['content']
+        if not isinstance(content, str):
+            return jsonify({'error': 'Content must be text'}), 400
 
-        # Create backup if file exists
-        if resolved.exists():
+        directory_fd = open_config_parent(config_root, relative_path)
+        try:
+            target_name = relative_path.parts[-1]
             try:
-                create_backup(config_root, resolved)
-            except (OSError, IOError, ValueError) as e:
-                logger.warning("Failed to create backup for %s: %s", filename, e)
-                # Continue without backup
+                target_stat = os.stat(
+                    target_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False)
+            except FileNotFoundError:
+                target_exists = False
+            else:
+                target_exists = stat.S_ISREG(target_stat.st_mode)
+                if not target_exists:
+                    return jsonify({'error': 'Not a regular file'}), 400
 
-        # Write new content
-        with resolved.open('w', encoding='utf-8') as f:
-            f.write(content)
+            if target_exists:
+                try:
+                    create_backup(config_root, resolved)
+                except (OSError, IOError, ValueError) as e:
+                    logger.warning("Failed to create backup for %s: %s", filename, e)
+                    # Continue without backup
+
+            file_fd = os.open(
+                target_name,
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o666,
+                dir_fd=directory_fd)
+            with os.fdopen(file_fd, 'w', encoding='utf-8') as file_handle:
+                if not stat.S_ISREG(os.fstat(file_handle.fileno()).st_mode):
+                    return jsonify({'error': 'Not a regular file'}), 400
+                file_handle.truncate(0)
+                file_handle.write(content)
+                file_handle.flush()
+                file_stat = os.fstat(file_handle.fileno())
+        finally:
+            os.close(directory_fd)
 
         logger.info("Saved file: %s", resolved)
 
         return jsonify({
             'success': True,
             'filename': filename,
-            'size': resolved.stat().st_size
+            'size': file_stat.st_size
         }), 200
 
     except PermissionError:
         logger.error("Permission denied writing to file %s", filename)
-        return jsonify({'error': 'Permission denied'}), 403
+        return jsonify({
+            'error': 'Access denied; symlinks must be relative and stay inside the config directory'
+        }), 403
     except (OSError, IOError) as e:
         logger.error("Error writing file %s: %s", filename, e)
         return jsonify({'error': 'Failed to write file'}), 500

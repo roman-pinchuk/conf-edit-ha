@@ -46,7 +46,7 @@ Prettier formatting is disabled by default. Enable **Format YAML and JSON on sav
 
 ## Security
 
-All file operations are restricted to the `/config` directory for security. The add-on cannot access files outside this directory.
+The editor restricts file reads and saves to the Home Assistant configuration directory. Use relative symlinks whose targets stay inside that directory. Absolute symlinks are rejected even if they point to a config file.
 
 The add-on web interface is available through Home Assistant Ingress only; it does not publish port 8099 on the host. Open the editor from the Home Assistant sidebar.
 
