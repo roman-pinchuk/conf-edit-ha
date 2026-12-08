@@ -64,7 +64,7 @@ platform_digest() {
   local architecture="$2"
 
   jq -er --arg arch "$architecture" \
-    '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] |
+    '[.manifest.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] |
       if length == 1 then .[0] else error("architecture missing or ambiguous") end' \
     "$manifest_file"
 }
@@ -74,7 +74,20 @@ manifest_for() {
   local version="$2"
   local output_file="$3"
 
-  docker buildx imagetools inspect --raw "${image}:${version}" > "$output_file"
+  docker buildx imagetools inspect --format '{{json .}}' \
+    "${image}:${version}" > "$output_file"
+}
+
+image_digest() {
+  local manifest_file="$1"
+  local digest
+
+  digest=$(jq -er '.manifest.digest' "$manifest_file")
+  if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "Invalid image index digest: ${digest}" >&2
+    return 1
+  fi
+  printf '%s\n' "$digest"
 }
 
 verify_image_revision() {
@@ -108,6 +121,38 @@ compare_manifest_architecture() {
     return 1
   fi
   printf '%s\n' "$expected_digest"
+}
+
+promote_architecture_alias() {
+  local image="$1"
+  local digest="$2"
+  local architecture="$3"
+  local expected_revision="$4"
+  local source_manifest
+  local latest_manifest
+  local source_layout
+  local latest_layout
+
+  new_temp_file
+  source_manifest=$TEMP_FILE
+  docker buildx imagetools inspect --format '{{json .}}' \
+    "${image}@${digest}" > "$source_manifest"
+  if [[ "$(image_digest "$source_manifest")" != "$digest" ]]; then
+    echo "Could not resolve verified ${image} index by digest" >&2
+    return 1
+  fi
+
+  docker buildx imagetools create --tag "${image}:latest" "${image}@${digest}"
+  verify_image_revision "${image}@${digest}" "$architecture" "$expected_revision"
+  new_temp_file
+  latest_manifest=$TEMP_FILE
+  manifest_for "$image" latest "$latest_manifest"
+  source_layout=$(jq -cS '.manifest | del(.digest, .size)' "$source_manifest")
+  latest_layout=$(jq -cS '.manifest | del(.digest, .size)' "$latest_manifest")
+  if [[ "$latest_layout" != "$source_layout" ]]; then
+    echo "Promoted ${image}:latest does not preserve verified index descriptors and annotations" >&2
+    return 1
+  fi
 }
 
 check_architecture_image() {
@@ -150,8 +195,8 @@ check_versioned_manifest() {
   inspect_error=$TEMP_FILE
   new_temp_file
   generic_manifest=$TEMP_FILE
-  if ! docker buildx imagetools inspect --raw "${generic_image}:${version}" \
-    >"$generic_manifest" 2>"$inspect_error"; then
+  if ! docker buildx imagetools inspect --format '{{json .}}' \
+    "${generic_image}:${version}" >"$generic_manifest" 2>"$inspect_error"; then
     if missing_registry_tag "$inspect_error"; then
       write_output publish true
       rm -f "$inspect_error" "$generic_manifest"
@@ -189,11 +234,14 @@ verify_versioned_manifest() {
   local architecture
   local docker_arch
   local source_image
+  local source_index_digest
+  local generic_index_digest
 
   generic_image=$(generic_image_name "$owner" "$image_name")
   new_temp_file
   generic_manifest=$TEMP_FILE
   manifest_for "$generic_image" "$version" "$generic_manifest"
+  generic_index_digest=$(image_digest "$generic_manifest")
 
   for architecture in amd64 arm64; do
     docker_arch=$(platform_name "$architecture")
@@ -201,12 +249,14 @@ verify_versioned_manifest() {
     new_temp_file
     arch_manifest=$TEMP_FILE
     manifest_for "$source_image" "$version" "$arch_manifest"
+    source_index_digest=$(image_digest "$arch_manifest")
     expected_digest=$(compare_manifest_architecture "$generic_manifest" "$arch_manifest" \
       "$architecture" "Versioned ${generic_image}:${version}")
     rm -f "$arch_manifest"
     verify_image_revision "${source_image}@${expected_digest}" "$docker_arch" "$expected_revision"
-    write_output "${architecture}_digest" "$expected_digest"
+    write_output "${architecture}_digest" "$source_index_digest"
   done
+  write_output index_digest "$generic_index_digest"
   rm -f "$generic_manifest"
 }
 
@@ -216,48 +266,48 @@ promote_stable_latest() {
   local expected_revision="$3"
   local amd64_digest="$4"
   local arm64_digest="$5"
+  local index_digest="$6"
   local generic_image
   local amd64_image
   local arm64_image
-  local arch
-  local latest_manifest
   local expected_digest
-  local actual_digest
+  local verified_manifest
+  local latest_manifest
+  local verified_layout
+  local latest_layout
 
   generic_image=$(generic_image_name "$owner" "$image_name")
   amd64_image=$(arch_image_name "$owner" "$image_name" amd64)
   arm64_image=$(arch_image_name "$owner" "$image_name" arm64)
-  for expected_digest in "$amd64_digest" "$arm64_digest"; do
+  for expected_digest in "$amd64_digest" "$arm64_digest" "$index_digest"; do
     if [[ ! "$expected_digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
       echo "Invalid verified image digest: ${expected_digest}" >&2
       return 1
     fi
   done
 
-  docker buildx imagetools create --tag "${amd64_image}:latest" "${amd64_image}@${amd64_digest}"
-  verify_image_revision "${amd64_image}@${amd64_digest}" amd64 "$expected_revision"
-  docker buildx imagetools create --tag "${arm64_image}:latest" "${arm64_image}@${arm64_digest}"
-  verify_image_revision "${arm64_image}@${arm64_digest}" arm64 "$expected_revision"
-  docker buildx imagetools create --tag "${generic_image}:latest" \
-    "${amd64_image}@${amd64_digest}" "${arm64_image}@${arm64_digest}"
+  new_temp_file
+  verified_manifest=$TEMP_FILE
+  docker buildx imagetools inspect --format '{{json .}}' \
+    "${generic_image}@${index_digest}" > "$verified_manifest"
+  if [[ "$(image_digest "$verified_manifest")" != "$index_digest" ]]; then
+    echo "Could not resolve the verified generic image index by digest" >&2
+    return 1
+  fi
 
+  promote_architecture_alias "$amd64_image" "$amd64_digest" amd64 "$expected_revision"
+  promote_architecture_alias "$arm64_image" "$arm64_digest" arm64 "$expected_revision"
+  docker buildx imagetools create --tag "${generic_image}:latest" \
+    "${generic_image}@${index_digest}"
   new_temp_file
   latest_manifest=$TEMP_FILE
   manifest_for "$generic_image" latest "$latest_manifest"
-  for arch in amd64 arm64; do
-    if [[ "$arch" == amd64 ]]; then
-      expected_digest="$amd64_digest"
-    else
-      expected_digest="$arm64_digest"
-    fi
-    actual_digest=$(platform_digest "$latest_manifest" "$arch")
-    if [[ "$actual_digest" != "$expected_digest" ]]; then
-      rm -f "$latest_manifest"
-      echo "Promoted generic latest does not match verified linux/${arch}" >&2
-      return 1
-    fi
-  done
-  rm -f "$latest_manifest"
+  verified_layout=$(jq -cS '.manifest | del(.digest, .size)' "$verified_manifest")
+  latest_layout=$(jq -cS '.manifest | del(.digest, .size)' "$latest_manifest")
+  if [[ "$latest_layout" != "$verified_layout" ]]; then
+    echo "Promoted generic latest does not preserve the verified index descriptors and annotations" >&2
+    return 1
+  fi
 }
 
 main() {

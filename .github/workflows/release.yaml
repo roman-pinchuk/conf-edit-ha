@@ -264,6 +264,7 @@ jobs:
     outputs:
       amd64_digest: ${{ steps.verify.outputs.amd64_digest }}
       arm64_digest: ${{ steps.verify.outputs.arm64_digest }}
+      index_digest: ${{ steps.verify.outputs.index_digest }}
     permissions:
       contents: read
       id-token: write
@@ -447,7 +448,8 @@ jobs:
         env:
           AMD64_DIGEST: ${{ needs.manifest.outputs.amd64_digest }}
           ARM64_DIGEST: ${{ needs.manifest.outputs.arm64_digest }}
+          INDEX_DIGEST: ${{ needs.manifest.outputs.index_digest }}
         run: |
           bash .github/scripts/release-images.sh promote-latest \
             "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$GITHUB_SHA" \
-            "$AMD64_DIGEST" "$ARM64_DIGEST"
+            "$AMD64_DIGEST" "$ARM64_DIGEST" "$INDEX_DIGEST"
