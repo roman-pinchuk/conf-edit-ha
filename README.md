@@ -50,6 +50,13 @@ Click the button below to add this repository to your Home Assistant:
 5. Start the add-on
 6. Access via the sidebar panel "Config Editor"
 
+### Beta channel
+
+The beta channel is opt-in and may contain bugs. Add
+`https://github.com/roman-pinchuk/conf-edit-ha#beta` as a separate repository
+to install **Configuration Editor (Beta)** alongside the stable add-on. Both
+versions can edit the same Home Assistant configuration files.
+
 ## Configuration
 
 Visual settings are available immediately from the gear button in the editor. Use it to change the theme, indentation guides, guide opacity, font size, line wrapping, and rainbow brackets.
