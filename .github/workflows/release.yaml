@@ -59,13 +59,23 @@ jobs:
 
       - name: Generate changelog
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME"^ 2>/dev/null || echo "")
+          if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
+            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+-'
+          else
+            TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          fi
+
+          PREV_TAG=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
+            | grep -E "$TAG_PATTERN" \
+            | grep -Fxv "$GITHUB_REF_NAME" \
+            | sort -V \
+            | tail -n 1 || true)
 
           if [ -z "$PREV_TAG" ]; then
-            LOG=$(git log --oneline --no-merges HEAD)
+            LOG=$(git log --oneline --no-merges "$GITHUB_SHA")
             PREV_TAG="(initial release)"
           else
-            LOG=$(git log --oneline --no-merges "$PREV_TAG"..HEAD)
+            LOG=$(git log --oneline --no-merges "$PREV_TAG".."$GITHUB_SHA")
           fi
 
           {
