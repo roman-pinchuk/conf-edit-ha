@@ -40,12 +40,11 @@ jobs:
           fi
 
           VERSION="${GITHUB_REF_NAME#v}"
+          CHANNEL_BRANCH=main
           if [[ "$VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
-            CHANNEL_BRANCH=beta
           else
             IS_PRERELEASE="false"
-            CHANNEL_BRANCH=main
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -53,7 +52,6 @@ jobs:
 
           git fetch origin \
             '+refs/heads/main:refs/remotes/origin/main' \
-            '+refs/heads/beta:refs/remotes/origin/beta' \
             --tags
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$CHANNEL_BRANCH"; then
             echo "Release tags must point to a commit on the $CHANNEL_BRANCH branch"
@@ -67,10 +65,31 @@ jobs:
             echo "Could not read the advertised version from $CHANNEL_BRANCH"
             exit 1
           fi
-          NEWEST_VERSION=$(printf 'v%s\n%s\n' "$CHANNEL_VERSION" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
-          if [[ "$NEWEST_VERSION" != "$GITHUB_REF_NAME" && "$CHANNEL_VERSION" != "$VERSION" ]]; then
-            echo "Refusing stale release $GITHUB_REF_NAME; $CHANNEL_BRANCH already advertises $CHANNEL_VERSION"
-            exit 1
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            NEWEST_VERSION=$(printf 'v%s\n%s\n' "$CHANNEL_VERSION" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+            if [[ "$NEWEST_VERSION" != "$GITHUB_REF_NAME" ]]; then
+              echo "Prerelease $GITHUB_REF_NAME must be newer than stable version $CHANNEL_VERSION"
+              exit 1
+            fi
+
+            PREVIOUS_PRERELEASE=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$' \
+              | grep -Fxv "$GITHUB_REF_NAME" \
+              | sort -V \
+              | tail -n 1 || true)
+            if [[ -n "$PREVIOUS_PRERELEASE" ]]; then
+              NEWEST_PRERELEASE=$(printf '%s\n%s\n' "$PREVIOUS_PRERELEASE" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+              if [[ "$NEWEST_PRERELEASE" != "$GITHUB_REF_NAME" ]]; then
+                echo "Refusing stale prerelease $GITHUB_REF_NAME; newer prerelease $PREVIOUS_PRERELEASE already exists"
+                exit 1
+              fi
+            fi
+          else
+            NEWEST_VERSION=$(printf 'v%s\n%s\n' "$CHANNEL_VERSION" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+            if [[ "$NEWEST_VERSION" != "$GITHUB_REF_NAME" && "$CHANNEL_VERSION" != "$VERSION" ]]; then
+              echo "Refusing stale release $GITHUB_REF_NAME; $CHANNEL_BRANCH already advertises $CHANNEL_VERSION"
+              exit 1
+            fi
           fi
 
           BUILDER_RUNS=$(gh api --paginate \
@@ -98,6 +117,13 @@ jobs:
             | grep -Fxv "$GITHUB_REF_NAME" \
             | sort -V \
             | tail -n 1 || true)
+
+          if [[ -z "$PREV_TAG" && "$TAG_PATTERN" == *- ]]; then
+            PREV_TAG=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1 || true)
+          fi
 
           if [ -z "$PREV_TAG" ]; then
             LOG=$(git log --oneline --no-merges "$GITHUB_SHA")
@@ -368,29 +394,14 @@ jobs:
           cat changelog.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Bump version and update changelog on release channel
+        if: needs.init.outputs.is_prerelease == 'false'
         env:
           GH_TOKEN: ${{ secrets.ADMIN_PAT }}
-          IS_PRERELEASE: ${{ needs.init.outputs.is_prerelease }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            TARGET_BRANCH=beta
-            if git ls-remote --exit-code --heads origin beta >/dev/null 2>&1; then
-              git fetch origin '+refs/heads/beta:refs/remotes/origin/beta'
-              git checkout -B beta origin/beta
-            else
-              # The first beta branch is created only after the versioned images
-              # have been built and pushed successfully.
-              git checkout -B beta "$GITHUB_SHA"
-            fi
-            sed -i 's/^name:.*/name: Configuration Editor Beta/' repository.yaml
-            sed -i 's/^name:.*/name: "Configuration Editor (Beta)"/' conf-edit-ha/config.yaml
-            sed -i 's/^panel_title:.*/panel_title: "Config Editor Beta"/' conf-edit-ha/config.yaml
-          else
-            TARGET_BRANCH=main
-            git fetch origin '+refs/heads/main:refs/remotes/origin/main'
-            git checkout -B main origin/main
-          fi
+          TARGET_BRANCH=main
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main'
+          git checkout -B main origin/main
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           
