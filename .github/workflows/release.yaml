@@ -18,6 +18,8 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version: ${{ steps.extract_version.outputs.version }}
+      image_tags: ${{ steps.extract_version.outputs.image_tags }}
+      is_prerelease: ${{ steps.extract_version.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,8 +29,33 @@ jobs:
         id: extract_version
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
+          {
+            echo "image_tags<<IMAGE_TAGS"
+            echo "$VERSION"
+            if [[ "$IS_PRERELEASE" == "false" ]]; then
+              echo "latest"
+            fi
+            echo "IMAGE_TAGS"
+          } >> $GITHUB_OUTPUT
+
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            if git ls-remote --exit-code --heads origin beta >/dev/null 2>&1; then
+              git fetch origin beta
+              BETA_SHA=$(git rev-parse origin/beta)
+              if [[ "$GITHUB_SHA" != "$BETA_SHA" ]]; then
+                echo "Prerelease tags must point to the current beta branch head"
+                exit 1
+              fi
+            fi
+          fi
 
       - name: Generate changelog
         run: |
@@ -161,9 +188,7 @@ jobs:
           context: ./conf-edit-ha
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image: ${{ matrix.image }}
-          image-tags: |
-            ${{ needs.init.outputs.version }}
-            latest
+          image-tags: ${{ needs.init.outputs.image_tags }}
           push: "true"
           version: ${{ needs.init.outputs.version }}
 
@@ -181,9 +206,7 @@ jobs:
           architectures: ${{ env.ARCHITECTURES }}
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image-name: ${{ env.IMAGE_NAME }}
-          image-tags: |
-            ${{ needs.init.outputs.version }}
-            latest
+          image-tags: ${{ needs.init.outputs.image_tags }}
 
   github-release:
     name: Create GitHub Release
@@ -205,20 +228,42 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.ADMIN_PAT }}
+          IS_PRERELEASE: ${{ needs.init.outputs.is_prerelease }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          RELEASE_ARGS=("$GITHUB_REF_NAME"
             --title "$GITHUB_REF_NAME" \
-            --notes-file changelog.md
+            --notes-file changelog.md)
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh release create "${RELEASE_ARGS[@]}"
 
-      - name: Bump version and update changelog on main
+      - name: Bump version and update changelog on release channel
         env:
           GH_TOKEN: ${{ secrets.ADMIN_PAT }}
+          IS_PRERELEASE: ${{ needs.init.outputs.is_prerelease }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            TARGET_BRANCH=beta
+            if git ls-remote --exit-code --heads origin beta >/dev/null 2>&1; then
+              git fetch origin beta
+              git checkout -B beta origin/beta
+            else
+              # The first beta branch is created only after the versioned images
+              # have been built and pushed successfully.
+              git checkout -B beta "$GITHUB_SHA"
+            fi
+            sed -i 's/^name:.*/name: Configuration Editor Beta/' repository.yaml
+            sed -i 's/^name:.*/name: "Configuration Editor (Beta)"/' conf-edit-ha/config.yaml
+            sed -i 's/^panel_title:.*/panel_title: "Config Editor Beta"/' conf-edit-ha/config.yaml
+          else
+            TARGET_BRANCH=main
+            git fetch origin main
+            git checkout -B main origin/main
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git checkout main
           
           DATE=$(git log -1 --format=%cs "$GITHUB_REF_NAME")
           sed -i "1s/.*/## [$VERSION] - $DATE/" changelog.md
@@ -241,8 +286,10 @@ jobs:
           
           sed -i "s/^version:.*/version: \"${VERSION}\"/" conf-edit-ha/config.yaml
           git add conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
-          git commit -m "chore: release ${VERSION} [skip ci]"
-          git push origin main
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: release ${VERSION} [skip ci]"
+            git push origin "$TARGET_BRANCH"
+          fi
 
       - name: Release Summary
         run: |
