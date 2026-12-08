@@ -1,5 +1,5 @@
-name: "Configuration Editor"
-version: "1.7.2"
+name: "Configuration Editor (Beta)"
+version: "1.8.0-beta.1"
 slug: "conf-edit-ha"
 description: "Lightweight YAML and JSON editor with syntax highlighting, entity autocomplete, and Home Assistant config validation"
 url: "https://github.com/roman-pinchuk/conf-edit-ha"
@@ -13,7 +13,7 @@ ingress: true
 environment:
   INGRESS_ONLY: "true"
 panel_icon: mdi:file-document-edit
-panel_title: "Config Editor"
+panel_title: "Config Editor Beta"
 hassio_api: true
 hassio_role: manager
 homeassistant_api: true

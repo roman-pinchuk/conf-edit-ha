@@ -6,6 +6,28 @@ All notable changes to the Configuration Editor project are documented in this f
 - feat: support editing JSON files with syntax highlighting and validation
 - feat: optionally format YAML and JSON with Prettier when saving
 
+## [1.8.0-beta.1] - 2026-12-08
+
+### Features
+- feat: add opt-in Home Assistant beta channel
+
+### Bug Fixes
+- fix: hide unsupported config symlinks from file tree
+- fix: confine config path resolution in the kernel
+- fix: anchor config file reads and writes
+- fix: anchor backup writes to config directory
+- fix: secure ingress and backup writes
+
+### Maintenance
+- chore: refresh frontend and backend dependencies
+- chore: upgrade add-on to Python 3.14
+- chore: release 1.7.2 [skip ci]
+
+### Other
+- docs: clarify config symlink support
+- ci: use Node 26 and reuse frontend artifact
+- ci: use native arm runner for backend tests
+
 ## [1.7.2] - 2026-11-06
 
 ### Bug Fixes
