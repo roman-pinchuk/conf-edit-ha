@@ -80,6 +80,7 @@ Enable **Format YAML and JSON on save** in the appearance settings to apply Pret
 - File access is restricted to the Home Assistant configuration directory
 - Automatic backups created before each save
 - No external dependencies or internet access required
+- [Report a security vulnerability privately](https://github.com/roman-pinchuk/conf-edit-ha/security/advisories/new)
 
 > [!CAUTION]
 > The editor only supports relative symlinks that resolve within the Home Assistant
