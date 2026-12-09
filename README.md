@@ -11,7 +11,7 @@
 ![Supports amd64](https://img.shields.io/badge/amd64-yes-green?style=flat-square)
 ![Supports aarch64](https://img.shields.io/badge/aarch64-yes-green?style=flat-square)
 
-<img width="5120" height="2880" alt="ha-edit-conf" src="https://github.com/user-attachments/assets/4192c6d1-ad33-4ed1-ad06-a3d2dc07272e" />
+<img width="2560" height="1440" alt="config-ha" src="https://github.com/user-attachments/assets/6b4594c6-0da1-4879-875b-2bcc2f456bfd" />
 
 A lightweight Home Assistant add-on that provides a simple text editor for configuration files with YAML and JSON syntax highlighting, entity autocomplete, and Home Assistant config validation after saving.
 
