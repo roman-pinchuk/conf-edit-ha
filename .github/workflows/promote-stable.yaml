@@ -1,5 +1,8 @@
 name: Promote stable release
 
+env:
+  IMAGE_NAME: conf-edit-ha
+
 on:
   push:
     branches: [main]

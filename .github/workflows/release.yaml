@@ -446,7 +446,7 @@ jobs:
             echo "No stable metadata changes are required"
             exit 0
           fi
-          git commit -m "chore: release ${VERSION} [skip ci]"
+          git commit -m "chore: release ${VERSION}"
 
           RELEASE_REF="refs/heads/${RELEASE_BRANCH}"
           EXISTING_SHA=$(git ls-remote origin "$RELEASE_REF" | awk 'NR == 1 {print $1}')
