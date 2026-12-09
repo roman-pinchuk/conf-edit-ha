@@ -1,0 +1,119 @@
+name: Promote stable release
+
+env:
+  IMAGE_NAME: conf-edit-ha
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - conf-edit-ha/config.yaml
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  detect-release:
+    name: Detect merged stable release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      promote: ${{ steps.release.outputs.promote }}
+      version: ${{ steps.release.outputs.version }}
+      tag_sha: ${{ steps.release.outputs.tag_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate stable version change and matching release tag
+        id: release
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' \
+            conf-edit-ha/config.yaml | head -n 1)
+          PREVIOUS_VERSION=$(git show "HEAD^:conf-edit-ha/config.yaml" 2>/dev/null \
+            | sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' \
+            | head -n 1 || true)
+
+          if [[ "$VERSION" == "$PREVIOUS_VERSION" ]]; then
+            echo "No version change; stable promotion is not needed"
+            { echo "promote=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Stable metadata must advertise a stable MAJOR.MINOR.PATCH version"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          if ! TAG_SHA=$(git rev-parse --verify "${TAG}^{commit}" 2>/dev/null); then
+            echo "No release tag exists for advertised version ${VERSION}"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$TAG_SHA" "$GITHUB_SHA"; then
+            echo "Release tag ${TAG} is not on main"
+            exit 1
+          fi
+
+          LATEST_STABLE_TAG=$(git tag --merged "$GITHUB_SHA" --list 'v*' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)
+          if [[ "$LATEST_STABLE_TAG" != "$TAG" ]]; then
+            echo "Refusing to promote stale version ${VERSION}; latest stable tag is ${LATEST_STABLE_TAG}"
+            exit 1
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "tag_sha=$TAG_SHA"
+            echo "promote=true"
+          } >> "$GITHUB_OUTPUT"
+
+  promote:
+    name: Verify and promote stable latest aliases
+    needs: detect-release
+    if: needs.detect-release.outputs.promote == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify versioned artifacts from the release tag
+        id: verify
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+          TAG_SHA: ${{ needs.detect-release.outputs.tag_sha }}
+        run: |
+          bash .github/scripts/release-images.sh verify-manifest \
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$VERSION" "$TAG_SHA"
+
+      - name: Promote verified versioned images to latest
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+          TAG_SHA: ${{ needs.detect-release.outputs.tag_sha }}
+          AMD64_DIGEST: ${{ steps.verify.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.verify.outputs.arm64_digest }}
+          INDEX_DIGEST: ${{ steps.verify.outputs.index_digest }}
+        run: |
+          bash .github/scripts/release-images.sh promote-latest \
+            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$TAG_SHA" \
+            "$AMD64_DIGEST" "$ARM64_DIGEST" "$INDEX_DIGEST"

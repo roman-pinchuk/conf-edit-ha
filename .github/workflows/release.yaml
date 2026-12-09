@@ -287,10 +287,6 @@ jobs:
     name: Publish multi-arch manifest
     needs: [init, build]
     runs-on: ubuntu-latest
-    outputs:
-      amd64_digest: ${{ steps.verify.outputs.amd64_digest }}
-      arm64_digest: ${{ steps.verify.outputs.arm64_digest }}
-      index_digest: ${{ steps.verify.outputs.index_digest }}
     permissions:
       contents: read
       id-token: write
@@ -340,11 +336,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          token: ${{ secrets.ADMIN_PAT }}
 
       - name: Download changelog
         uses: actions/download-artifact@v8
@@ -353,7 +349,7 @@ jobs:
 
       - name: Create GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_PAT }}
+          GH_TOKEN: ${{ github.token }}
           IS_PRERELEASE: ${{ needs.init.outputs.is_prerelease }}
         run: |
           if gh release view "$GITHUB_REF_NAME" --json tagName,isPrerelease >/tmp/existing-release.json 2>/dev/null; then
@@ -393,20 +389,37 @@ jobs:
           EOF
           cat changelog.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Bump version and update changelog on release channel
+      - name: Prepare stable release metadata pull request
         if: needs.init.outputs.is_prerelease == 'false'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_PAT }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.init.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARGET_BRANCH=main
+          RELEASE_BRANCH="release/v${VERSION}"
           git fetch origin '+refs/heads/main:refs/remotes/origin/main'
           git checkout -B main origin/main
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          
+          CURRENT_VERSION=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' \
+            conf-edit-ha/config.yaml | head -n 1)
+          if [[ -z "$CURRENT_VERSION" ]]; then
+            echo "Could not read the current stable version from main"
+            exit 1
+          fi
+          CURRENT_NEWEST=$(printf 'v%s\nv%s\n' "$CURRENT_VERSION" "$VERSION" | sort -V | tail -n 1)
+          if [[ "$CURRENT_NEWEST" != "v${VERSION}" && "$CURRENT_VERSION" != "$VERSION" ]]; then
+            echo "Refusing to prepare stale metadata for ${VERSION}; main already advertises ${CURRENT_VERSION}"
+            exit 1
+          fi
+
           DATE=$(git log -1 --format=%cs "$GITHUB_REF_NAME")
           RELEASE_HEADING="## [$VERSION] - $DATE"
+          if [[ "$CURRENT_VERSION" == "$VERSION" ]] && grep -Fqx "$RELEASE_HEADING" CHANGELOG.md; then
+            echo "Stable metadata for ${VERSION} is already merged"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
           if ! grep -Fqx "$RELEASE_HEADING" CHANGELOG.md; then
             sed -i "1s/.*/$RELEASE_HEADING/" changelog.md
             echo "" >> changelog.md
@@ -423,44 +436,42 @@ jobs:
             ' CHANGELOG.md > CHANGELOG.tmp
             mv CHANGELOG.tmp CHANGELOG.md
           fi
-          
+
           # Copy to add-on folder so Home Assistant UI shows the latest changelog
           cp CHANGELOG.md conf-edit-ha/CHANGELOG.md
-          
+
           sed -i "s/^version:.*/version: \"${VERSION}\"/" conf-edit-ha/config.yaml
-          git add repository.yaml conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: release ${VERSION} [skip ci]"
-            git push origin "$TARGET_BRANCH"
+          git add conf-edit-ha/config.yaml CHANGELOG.md conf-edit-ha/CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "No stable metadata changes are required"
+            exit 0
+          fi
+          git commit -m "chore: release ${VERSION}"
+
+          RELEASE_REF="refs/heads/${RELEASE_BRANCH}"
+          EXISTING_SHA=$(git ls-remote origin "$RELEASE_REF" | awk 'NR == 1 {print $1}')
+          if [[ -n "$EXISTING_SHA" ]]; then
+            git push "--force-with-lease=${RELEASE_REF}:${EXISTING_SHA}" \
+              origin "HEAD:${RELEASE_REF}"
+          else
+            git push origin "HEAD:${RELEASE_REF}"
           fi
 
-  promote-stable-latest:
-    name: Promote stable latest tags
-    needs: [init, manifest, github-release]
-    if: needs.init.outputs.is_prerelease == 'false'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v6
+          OPEN_PR=$(gh pr list --head "$RELEASE_BRANCH" --base main --state open \
+            --json url --jq '.[0].url // ""')
+          if [[ -n "$OPEN_PR" ]]; then
+            echo "Updated existing stable metadata PR: ${OPEN_PR}"
+            exit 0
+          fi
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Promote verified versioned images to latest
-        env:
-          AMD64_DIGEST: ${{ needs.manifest.outputs.amd64_digest }}
-          ARM64_DIGEST: ${{ needs.manifest.outputs.arm64_digest }}
-          INDEX_DIGEST: ${{ needs.manifest.outputs.index_digest }}
-        run: |
-          bash .github/scripts/release-images.sh promote-latest \
-            "$GITHUB_REPOSITORY_OWNER" "$IMAGE_NAME" "$GITHUB_SHA" \
-            "$AMD64_DIGEST" "$ARM64_DIGEST" "$INDEX_DIGEST"
+          CLOSED_PR=$(gh pr list --head "$RELEASE_BRANCH" --base main --state closed \
+            --json url,mergedAt --jq '[.[] | select(.mergedAt == null)] | .[0].url // ""')
+          if [[ -n "$CLOSED_PR" ]]; then
+            gh pr reopen "$CLOSED_PR" --comment "Reopened by the release workflow for ${VERSION}."
+          else
+            gh pr create \
+              --base main \
+              --head "$RELEASE_BRANCH" \
+              --title "chore: release ${VERSION}" \
+              --body "Updates the Home Assistant app version and changelog for stable release ${GITHUB_REF_NAME}. The verified versioned images are already available; merging this PR allows the stable latest aliases to be promoted."
+          fi
