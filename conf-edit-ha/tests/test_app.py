@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,25 @@ from app import build_file_tree
 
 
 class BuildFileTreeTests(unittest.TestCase):
+    def test_repeated_tree_builds_do_not_leak_file_descriptors(self):
+        fd_directory = Path('/proc/self/fd')
+        if not fd_directory.is_dir():
+            self.skipTest('Open file descriptor counts require /proc/self/fd')
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for index in range(5):
+                directory = root / f'directory-{index}'
+                directory.mkdir()
+                (directory / 'configuration.yaml').write_text(
+                    'enabled: true', encoding='utf-8')
+
+            before = len(os.listdir(fd_directory))
+            for _ in range(10):
+                build_file_tree(root)
+
+            self.assertEqual(len(os.listdir(fd_directory)), before)
+
     def test_includes_hidden_directories_and_supported_files(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

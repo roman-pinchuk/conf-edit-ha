@@ -387,7 +387,7 @@ def _build_file_tree(root_fd, directory_fd, relative_directory, ancestors):
     """Build one directory level using descriptors opened beneath root_fd."""
     nodes = []
     try:
-        with os.scandir(os.dup(directory_fd)) as entries:
+        with os.scandir(directory_fd) as entries:
             entry_names = sorted(
                 (entry.name for entry in entries),
                 key=lambda name: name)
