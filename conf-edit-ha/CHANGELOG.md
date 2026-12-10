@@ -6,6 +6,28 @@ All notable changes to the Configuration Editor project are documented in this f
 - feat: support editing JSON files with syntax highlighting and validation
 - feat: optionally format YAML and JSON with Prettier when saving
 
+## [1.8.1] - 2026-12-10
+
+### Features
+- feat: publish prereleases from main only
+
+### Bug Fixes
+- fix: close file tree scan descriptors
+- fix(ci): ensure stable promotion workflow runs
+- fix: use stable tag as first prerelease baseline
+- fix: preserve verified OCI indexes on promotion
+- fix: pin stable promotion to verified image digests
+
+### Maintenance
+- chore: release 1.8.0 [skip ci]
+
+### Other
+- Replace configuration image in README
+- docs: add private vulnerability reporting link
+- ci: replace release PAT with metadata PR
+- refactor: simplify release workflow
+- ci: harden stable and beta release publishing
+
 ## [1.8.0] - 2026-12-08
 
 ### Features
